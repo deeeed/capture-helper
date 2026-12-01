@@ -4,11 +4,13 @@ cd "$(dirname "$0")/.."
 
 swift build -c release --arch arm64 --arch x86_64
 
+bin_dir="$(swift build --show-bin-path -c release --arch arm64 --arch x86_64 2>/dev/null || true)"
 release_bin=""
 for candidate in \
-  .build/apple/Products/Release/capture-helper \
-  .build/release/capture-helper; do
-  if [ -f "$candidate" ]; then
+  "${bin_dir:+$bin_dir/capture-helper}" \
+  .build/release/capture-helper \
+  .build/apple/Products/Release/capture-helper; do
+  if [ -n "$candidate" ] && [ -f "$candidate" ]; then
     release_bin="$candidate"
     break
   fi
