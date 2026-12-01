@@ -43,7 +43,11 @@ final class SessionIO: @unchecked Sendable {
         self.stderrHandler = stderrHandler
     }
 
-    static func direct(config: Config) -> SessionIO {
+    static func direct(
+        config: Config,
+        stdoutFD: Int32 = STDOUT_FILENO,
+        stderrFD: Int32 = STDERR_FILENO
+    ) -> SessionIO {
         final class WeakSessionBox: @unchecked Sendable {
             weak var session: SessionIO?
         }
@@ -59,7 +63,7 @@ final class SessionIO: @unchecked Sendable {
             isBrokerSession: false,
             stdoutHandler: { data in
                 let ok = outLock.withLock {
-                    writeAllFD(STDOUT_FILENO, data: data)
+                    writeAllFD(stdoutFD, data: data)
                 }
                 if !ok {
                     DispatchQueue.global(qos: .userInitiated).async {
@@ -70,7 +74,7 @@ final class SessionIO: @unchecked Sendable {
             },
             stderrHandler: { data in
                 errLock.withLock {
-                    _ = writeAllFD(STDERR_FILENO, data: data)
+                    _ = writeAllFD(stderrFD, data: data)
                 }
             }
         )
@@ -197,6 +201,11 @@ final class SessionIO: @unchecked Sendable {
 
     // MARK: - Stdin
 
+    /// Charge at least 1 byte per queued line so empty-line floods still hit maxStdinBufferBytes.
+    private static func queuedLineCost(_ line: String) -> Int {
+        line.utf8.count + 1
+    }
+
     func feedStdinData(_ data: Data) {
         guard !data.isEmpty else { return }
         var toResume: [(CheckedContinuation<String?, Never>, String?)] = []
@@ -217,10 +226,11 @@ final class SessionIO: @unchecked Sendable {
             } else {
                 stdinBuffer.append(data)
                 queuedStdinBytes += data.count
-                while let newlineIndex = stdinBuffer.firstIndex(of: 0x0A) {
-                    let lineData = stdinBuffer.prefix(upTo: newlineIndex)
-                    let consumed = newlineIndex - stdinBuffer.startIndex + 1
-                    stdinBuffer.removeSubrange(...newlineIndex)
+                var cursor = stdinBuffer.startIndex
+                while let newlineIndex = stdinBuffer[cursor...].firstIndex(of: 0x0A) {
+                    let lineData = stdinBuffer[cursor..<newlineIndex]
+                    let consumed = newlineIndex - cursor + 1
+                    cursor = stdinBuffer.index(after: newlineIndex)
                     var line = String(decoding: lineData, as: UTF8.self)
                     if line.hasSuffix("\r") { line.removeLast() }
                     if !stdinWaiters.isEmpty {
@@ -228,10 +238,12 @@ final class SessionIO: @unchecked Sendable {
                         let waiter = stdinWaiters.removeFirst()
                         toResume.append((waiter.continuation, line))
                     } else {
-                        // Account for stored line bytes; drop separator overhead cleanly.
-                        queuedStdinBytes = max(0, queuedStdinBytes - consumed) + line.utf8.count
+                        queuedStdinBytes = max(0, queuedStdinBytes - consumed) + Self.queuedLineCost(line)
                         stdinLines.append(line)
                     }
+                }
+                if cursor > stdinBuffer.startIndex {
+                    stdinBuffer.removeSubrange(stdinBuffer.startIndex..<cursor)
                 }
             }
         }
@@ -265,7 +277,7 @@ final class SessionIO: @unchecked Sendable {
                     let waiter = stdinWaiters.removeFirst()
                     toResume.append((waiter.continuation, line))
                 } else {
-                    queuedStdinBytes = max(0, queuedStdinBytes - consumed) + line.utf8.count
+                    queuedStdinBytes = max(0, queuedStdinBytes - consumed) + Self.queuedLineCost(line)
                     stdinLines.append(line)
                 }
             }
@@ -293,7 +305,7 @@ final class SessionIO: @unchecked Sendable {
                 stdinLock.lock()
                 if !stdinLines.isEmpty {
                     let line = stdinLines.removeFirst()
-                    queuedStdinBytes = max(0, queuedStdinBytes - line.utf8.count)
+                    queuedStdinBytes = max(0, queuedStdinBytes - Self.queuedLineCost(line))
                     stdinLock.unlock()
                     continuation.resume(returning: line)
                     return

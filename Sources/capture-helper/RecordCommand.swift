@@ -37,22 +37,37 @@ enum ActiveRecordingPaths {
         return canonicalOut == canonicalTiming ? [canonicalOut] : [canonicalOut, canonicalTiming]
     }
 
-    private static func canonicalPath(for url: URL) -> String {
+    static func canonicalPath(for url: URL) -> String {
         let standardized = url.standardizedFileURL
-        var missingComponents: [String] = []
-        var current = standardized
+        let fileName = standardized.lastPathComponent
+        let parentDir = standardized.deletingLastPathComponent()
+
+        // Resolve symlinks only on the parent directory hierarchy so symlinks at the
+        // final output/sidecar entry are reserved by their own directory entry name
+        // rather than their target path.
+        var missingDirComponents: [String] = []
+        var current = parentDir
         let fm = FileManager.default
         while !fm.fileExists(atPath: current.path) {
-            let parent = current.deletingLastPathComponent()
-            if parent.path == current.path { break }
-            missingComponents.append(current.lastPathComponent)
-            current = parent
+            let next = current.deletingLastPathComponent()
+            if next.path == current.path { break }
+            missingDirComponents.append(current.lastPathComponent)
+            current = next
         }
-        var resolved = current.resolvingSymlinksInPath()
-        for component in missingComponents.reversed() {
+
+        let resolvedAncestor = current.resolvingSymlinksInPath()
+        var resolved = resolvedAncestor
+        for component in missingDirComponents.reversed() {
             resolved.appendPathComponent(component)
         }
-        return resolved.standardizedFileURL.path
+        if !fileName.isEmpty && fileName != "/" {
+            resolved.appendPathComponent(fileName)
+        }
+
+        let path = resolved.standardizedFileURL.path
+        let values = try? resolvedAncestor.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
+        let isCaseSensitive = values?.volumeSupportsCaseSensitiveNames ?? true
+        return isCaseSensitive ? path : path.lowercased()
     }
 }
 

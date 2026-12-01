@@ -159,8 +159,12 @@ enum BrokerWire {
         return writeAllFD(fd, data: frame)
     }
 
-    static func readFrame(fd: Int32, maxPayloadBytes: Int) throws -> BrokerFrame {
-        let header = try readExact(fd: fd, count: 5)
+    static func readFrame(
+        fd: Int32,
+        maxPayloadBytes: Int,
+        deadline: DispatchTime? = nil
+    ) throws -> BrokerFrame {
+        let header = try readExact(fd: fd, count: 5, deadline: deadline)
         guard let type = BrokerFrameType(rawValue: header[0]) else {
             throw BrokerWireError.invalidFrameType(header[0])
         }
@@ -173,17 +177,25 @@ enum BrokerWire {
         guard length <= maxPayloadBytes else {
             throw BrokerWireError.frameTooLarge(length)
         }
-        let payload = length > 0 ? try readExact(fd: fd, count: length) : Data()
+        let payload = length > 0 ? try readExact(fd: fd, count: length, deadline: deadline) : Data()
         return BrokerFrame(type: type, payload: payload)
     }
 
-    private static func readExact(fd: Int32, count: Int) throws -> Data {
+    private static func readExact(fd: Int32, count: Int, deadline: DispatchTime? = nil) throws -> Data {
         var buffer = Data(count: count)
         var offset = 0
         try buffer.withUnsafeMutableBytes { raw in
             guard let base = raw.baseAddress else { return }
             let bytes = base.assumingMemoryBound(to: UInt8.self)
             while offset < count {
+                if let deadline {
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    guard now < deadline.uptimeNanoseconds else {
+                        throw BrokerWireError.ioError(ETIMEDOUT)
+                    }
+                    let remainingSeconds = Double(deadline.uptimeNanoseconds - now) / 1_000_000_000.0
+                    setReceiveTimeout(fd, seconds: max(0.001, remainingSeconds))
+                }
                 let n = Darwin.read(fd, bytes.advanced(by: offset), count - offset)
                 if n > 0 {
                     offset += n

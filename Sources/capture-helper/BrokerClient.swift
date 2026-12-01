@@ -345,9 +345,13 @@ private func tryConnectAndHandshake(socketPath: String, timeoutSeconds: Double) 
         return .unauthorizedPeer
     }
 
-    BrokerWire.setReceiveTimeout(fd, seconds: max(0.05, timeoutSeconds))
+    let handshakeDeadline = DispatchTime.now() + max(0.05, timeoutSeconds)
     do {
-        let frame = try BrokerWire.readFrame(fd: fd, maxPayloadBytes: BrokerConfig.maxClientInboundFrameBytes)
+        let frame = try BrokerWire.readFrame(
+            fd: fd,
+            maxPayloadBytes: BrokerConfig.maxClientInboundFrameBytes,
+            deadline: handshakeDeadline
+        )
         guard frame.type == .hello else {
             Darwin.close(fd)
             return .unavailable

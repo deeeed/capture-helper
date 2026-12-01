@@ -17,6 +17,8 @@ final class BrokerUnitTests: XCTestCase {
         XCTAssertTrue(BrokerWire.writeFrame(fd: fds[0], type: .stdout, payload: binaryPayload))
         XCTAssertTrue(BrokerWire.writeFrame(fd: fds[0], type: .exit, payload: BrokerWire.encodeInt32Payload(3)))
 
+        BrokerWire.setReceiveTimeout(fds[1], seconds: 2.0)
+
         let f1 = try BrokerWire.readFrame(fd: fds[1], maxPayloadBytes: 1024)
         XCTAssertEqual(f1.type, .stdout)
         XCTAssertEqual(f1.payload, binaryPayload)
@@ -24,6 +26,22 @@ final class BrokerUnitTests: XCTestCase {
         let f2 = try BrokerWire.readFrame(fd: fds[1], maxPayloadBytes: 1024)
         XCTAssertEqual(f2.type, .exit)
         XCTAssertEqual(BrokerWire.decodeInt32Payload(f2.payload), 3)
+    }
+
+    func testWireReadFrameRespectsMonotonicDeadline() throws {
+        var fds: [Int32] = [-1, -1]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        defer {
+            close(fds[0])
+            close(fds[1])
+        }
+
+        // Send only 2 bytes of a 5-byte frame header and stall.
+        XCTAssertTrue(writeAllFD(fds[0], data: Data([BrokerFrameType.hello.rawValue, 0x00])))
+        let started = Date()
+        let deadline = DispatchTime.now() + 0.15
+        XCTAssertThrowsError(try BrokerWire.readFrame(fd: fds[1], maxPayloadBytes: 1024, deadline: deadline))
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1.5)
     }
 
     func testUnixSocketPathLengthGuardRejectsOverlongPaths() {
@@ -211,6 +229,81 @@ final class BrokerUnitTests: XCTestCase {
         ActiveRecordingPaths.release(keys)
         let reacquired = try ActiveRecordingPaths.reserve(outputURL: outViaPrivateTmp)
         ActiveRecordingPaths.release(reacquired)
+    }
+
+    func testActiveRecordingPathsPreservesSymlinkEntryAndRespectsVolumeCaseSensitivity() throws {
+        let shortId = String(UUID().uuidString.prefix(8))
+        let baseDir = URL(fileURLWithPath: "/tmp/ch-res-sym-\(getuid())-\(shortId)")
+        try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+
+        let targetURL = baseDir.appendingPathComponent("target.mp4")
+        let linkURL = baseDir.appendingPathComponent("link.mp4")
+        try Data("orig".utf8).write(to: targetURL)
+        try FileManager.default.createSymbolicLink(atPath: linkURL.path, withDestinationPath: targetURL.path)
+
+        // Reserving the symlink reserves the link's own directory entry, not its target.
+        let linkKeys = try ActiveRecordingPaths.reserve(outputURL: linkURL)
+        defer { ActiveRecordingPaths.release(linkKeys) }
+        let targetKeys = try ActiveRecordingPaths.reserve(outputURL: targetURL)
+        ActiveRecordingPaths.release(targetKeys)
+
+        // Check destination volume case-sensitivity.
+        let resolvedDir = baseDir.resolvingSymlinksInPath()
+        let isCaseSensitive = (try? resolvedDir.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames) ?? true
+        let upperURL = baseDir.appendingPathComponent("MixedCase.mp4")
+        let lowerURL = baseDir.appendingPathComponent("mixedcase.mp4")
+        let upperKeys = try ActiveRecordingPaths.reserve(outputURL: upperURL)
+        defer { ActiveRecordingPaths.release(upperKeys) }
+        if !isCaseSensitive {
+            XCTAssertThrowsError(try ActiveRecordingPaths.reserve(outputURL: lowerURL))
+        } else {
+            let lowerKeys = try ActiveRecordingPaths.reserve(outputURL: lowerURL)
+            ActiveRecordingPaths.release(lowerKeys)
+        }
+    }
+
+    func testSessionIOEmptyLineFloodTriggersStdinOverflow() async {
+        let errBox = LockedData()
+        let session = SessionIO(
+            config: Config(),
+            cwd: "/tmp",
+            environment: [:],
+            executablePath: "/usr/local/bin/capture-helper",
+            isBrokerSession: true,
+            stdoutHandler: { _ in },
+            stderrHandler: { errBox.append($0) }
+        )
+
+        let chunk = Data(repeating: 0x0A, count: 64 * 1024)
+        var fed = 0
+        while fed <= SessionIO.maxStdinBufferBytes + 64 * 1024 && !session.isCancelled {
+            session.feedStdinData(chunk)
+            fed += chunk.count
+        }
+
+        XCTAssertTrue(session.isCancelled)
+        let errText = String(data: errBox.data, encoding: .utf8) ?? ""
+        XCTAssertTrue(errText.contains("\"stdin_overflow\""), errText)
+        let line = await session.nextStdinLine()
+        XCTAssertNil(line)
+    }
+
+    func testDirectSessionIOCancelsOnStdoutBrokenPipe() throws {
+        signal(SIGPIPE, SIG_IGN)
+        var fds: [Int32] = [-1, -1]
+        XCTAssertEqual(pipe(&fds), 0)
+        // Close read end immediately so writing to fds[1] triggers EPIPE.
+        close(fds[0])
+        defer { close(fds[1]) }
+
+        let session = SessionIO.direct(config: Config(), stdoutFD: fds[1], stderrFD: STDERR_FILENO)
+        let cancelled = expectation(description: "session cancelled on stdout EPIPE")
+        session.onCancel { cancelled.fulfill() }
+
+        session.writeStdout(Data("trigger-epipe".utf8))
+        wait(for: [cancelled], timeout: 2.0)
+        XCTAssertTrue(session.isCancelled)
     }
 }
 

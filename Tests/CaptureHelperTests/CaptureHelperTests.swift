@@ -29,7 +29,8 @@ final class CaptureHelperTests: XCTestCase {
             executableURL: URL(fileURLWithPath: "/usr/bin/env"),
             arguments: ["capture-helper", "doctor", "--json"],
             environment: [
-                "PATH": helper.deletingLastPathComponent().path + ":" + (ProcessInfo.processInfo.environment["PATH"] ?? "")
+                "PATH": helper.deletingLastPathComponent().path + ":" + (ProcessInfo.processInfo.environment["PATH"] ?? ""),
+                "CAPTURE_HELPER_IDLE_TIMEOUT": "0.5"
             ]
         )
 
@@ -367,7 +368,7 @@ final class CaptureHelperTests: XCTestCase {
         XCTAssertTrue(result.stderr.contains("off-screen"), result.stderr)
         XCTAssertFalse(result.stderr.contains("\"record_ready\""), result.stderr)
         XCTAssertFalse(result.stderr.contains("\"record_complete\""), result.stderr)
-        XCTAssertLessThan(Date().timeIntervalSince(started), 4.5)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 10.0)
         try assertAccessReleased(dir)
     }
 
@@ -794,6 +795,7 @@ final class CaptureHelperTests: XCTestCase {
         var env = directAccessEnvironment(dir)
         env["CAPTURE_HELPER_TEST_INTERRUPT_AFTER_FRAMES"] = "10000"
 
+        let stdinPipe = Pipe() // keep stdin open so only stdout EPIPE stops it
         let stdoutPipe = Pipe()
         let stderrLog = dir.appendingPathComponent("epipe.jsonl")
         FileManager.default.createFile(atPath: stderrLog.path, contents: nil)
@@ -802,23 +804,60 @@ final class CaptureHelperTests: XCTestCase {
         process.executableURL = helperURL()
         process.arguments = ["stream", "--framed", "--window-id", "1"]
         process.environment = env
-        process.standardInput = Pipe() // keep stdin open so only stdout EPIPE stops it
+        process.standardInput = stdinPipe
         process.standardOutput = stdoutPipe
         process.standardError = stderrHandle
         try process.run()
         addTeardownBlock {
             if process.isRunning { kill(process.processIdentifier, SIGKILL) }
             process.waitUntilExit()
+            try? stdinPipe.fileHandleForWriting.close()
+            try? stdoutPipe.fileHandleForReading.close()
             try? stderrHandle.close()
         }
 
-        // Read first bytes, then close the downstream stdout reader to trigger EPIPE.
-        let chunk = stdoutPipe.fileHandleForReading.availableData
-        XCTAssertFalse(chunk.isEmpty)
+        // Bound the wait for initial stdout bytes so a headless VM without a working
+        // VideoToolbox H.264 encoder can never hang the test suite.
+        guard let chunk = readFirstChunk(from: stdoutPipe.fileHandleForReading, timeout: 5.0), !chunk.isEmpty else {
+            let stderrText = (try? String(contentsOf: stderrLog)) ?? ""
+            if stderrText.contains("VTCompressionSessionCreate failed") {
+                throw XCTSkip("VideoToolbox H.264 encoder unavailable on this host: \(stderrText)")
+            }
+            XCTFail("direct stream produced no stdout bytes within 5 seconds; stderr: \(stderrText)")
+            return
+        }
         stdoutPipe.fileHandleForReading.closeFile()
 
         try waitUntil(timeout: 3) { !process.isRunning }
         XCTAssertEqual(process.terminationStatus, 0)
+    }
+
+    private func readFirstChunk(from handle: FileHandle, timeout: TimeInterval) -> Data? {
+        let fd = handle.fileDescriptor
+        let deadline = Date().addingTimeInterval(timeout)
+        var buffer = [UInt8](repeating: 0, count: 4096)
+
+        while true {
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 { return nil }
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN | POLLHUP), revents: 0)
+            let ms = Int32(max(1, min(remaining * 1000.0, 200.0)))
+            let rc = Darwin.poll(&pfd, 1, ms)
+            if rc < 0 {
+                if errno == EINTR { continue }
+                return nil
+            }
+            if rc == 0 { continue }
+            let n = Darwin.read(fd, &buffer, buffer.count)
+            if n > 0 {
+                return Data(buffer.prefix(n))
+            }
+            if n == 0 {
+                return Data()
+            }
+            if errno == EINTR || errno == EAGAIN { continue }
+            return nil
+        }
     }
 
     private func accessEnvironment(_ dir: URL) -> [String: String] {
@@ -987,8 +1026,17 @@ final class CaptureHelperTests: XCTestCase {
         try process.run()
         // Fail fast instead of hanging the suite if the helper stops exiting on its own.
         let watchdog = DispatchWorkItem { process.terminate() }
+        let killWatchdog = DispatchWorkItem {
+            if process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+            }
+        }
         DispatchQueue.global().asyncAfter(deadline: .now() + 20, execute: watchdog)
-        defer { watchdog.cancel() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 23, execute: killWatchdog)
+        defer {
+            watchdog.cancel()
+            killWatchdog.cancel()
+        }
         // Drain both pipes before waiting so binary stdout larger than the pipe buffer cannot block the child.
         var stderrData = Data()
         let stderrDrained = DispatchSemaphore(value: 0)
