@@ -11,24 +11,22 @@ func runBrokerClient(_ config: Config) -> Never {
     case .connected(let fd, let hello):
         connection = (fd, hello)
     case .legacyLockBusy:
-        handleLegacyLockBusy(config)
+        let busyError = CaptureError.captureBusy(
+            "another capture-helper command is using ScreenCaptureKit on this host; wait for it to finish"
+        )
+        handleBrokerUnavailable(config, error: busyError)
     case .failed(let error):
-        if config.command == .doctor {
-            // Preserve doctor's report structure on busy/access errors if possible.
-            handleLegacyLockBusy(config)
-        }
-        logError(error)
-        exit(1)
+        handleBrokerUnavailable(config, error: error)
     }
 
     let fd = connection.fd
     let hello = connection.hello
     guard hello.protocolVersion == BrokerConfig.protocolVersion else {
         Darwin.close(fd)
-        logError(CaptureError.setupFailed(
+        let err = CaptureError.setupFailed(
             "incompatible broker protocol version \(hello.protocolVersion); client expects \(BrokerConfig.protocolVersion)"
-        ))
-        exit(1)
+        )
+        handleBrokerUnavailable(config, error: err)
     }
 
     let request = BrokerSessionRequest(
@@ -62,26 +60,30 @@ func runBrokerClient(_ config: Config) -> Never {
     }
 
     // Forward SIGINT/SIGTERM to the broker so active recordings finalize cleanly before exit.
-    // A second signal force-exits the client; a bounded grace timer also prevents hanging
-    // indefinitely if an underlying OS call ignores cancellation.
+    // Arm the grace timer BEFORE attempting socket writes, and send the frame off-queue so a
+    // blocked socket write can never delay the grace timeout or block a second forced signal.
     let signalState = ClientSignalState()
     signal(SIGINT, SIG_IGN)
     signal(SIGTERM, SIG_IGN)
     let signalQueue = DispatchQueue(label: "broker-client-signals")
+    let sendSignalQueue = DispatchQueue(label: "broker-client-signal-send")
+    let graceTimerQueue = DispatchQueue(label: "broker-client-signal-grace")
     let signalGraceSeconds: TimeInterval = (config.command == .record) ? 10.0 : 2.0
     let signalSources = [SIGINT, SIGTERM].map { sig in
         let source = DispatchSource.makeSignalSource(signal: sig, queue: signalQueue)
         source.setEventHandler {
             let firstSignal = signalState.markSignaled()
             if firstSignal {
-                _ = sendFrame(.signal, BrokerWire.encodeInt32Payload(sig))
-                signalQueue.asyncAfter(deadline: .now() + signalGraceSeconds) {
+                graceTimerQueue.asyncAfter(deadline: .now() + signalGraceSeconds) {
                     _ = Darwin.shutdown(fd, SHUT_RDWR)
-                    exit(128 + sig)
+                    Darwin._exit(128 + sig)
+                }
+                sendSignalQueue.async {
+                    _ = sendFrame(.signal, BrokerWire.encodeInt32Payload(sig))
                 }
             } else {
                 _ = Darwin.shutdown(fd, SHUT_RDWR)
-                exit(128 + sig)
+                Darwin._exit(128 + sig)
             }
         }
         source.resume()
@@ -161,13 +163,33 @@ private enum BrokerConnectOutcome {
     case failed(Error)
 }
 
+private enum HandshakeAttempt {
+    case connected(Int32, BrokerHello)
+    case unauthorizedPeer
+    case unavailable
+}
+
 private func connectOrSpawnBroker(
     socketPath: String,
     environment: [String: String]
 ) -> BrokerConnectOutcome {
+    let deadline = Date().addingTimeInterval(3.0)
+
     // Fast path: broker already listening.
-    if let connected = tryConnectAndHandshake(socketPath: socketPath) {
-        return .connected(connected.fd, connected.hello)
+    switch tryConnectAndHandshake(socketPath: socketPath, timeoutSeconds: 1.0) {
+    case .connected(let fd, let hello):
+        return .connected(fd, hello)
+    case .unauthorizedPeer:
+        return .failed(CaptureError.setupFailed(
+            "refusing to connect to broker socket \(socketPath): peer UID does not match current user"
+        ))
+    case .unavailable:
+        break
+    }
+
+    // Validate socket path before spawning so non-socket paths or overlong paths fail fast.
+    if let pathError = validateClientSocketPath(socketPath) {
+        return .failed(pathError)
     }
 
     // Check lock state before spawning to preserve legacy/direct capture_busy immediately.
@@ -176,8 +198,16 @@ private func connectOrSpawnBroker(
         // Brief grace check in case a racing broker just took flock and is writing its marker.
         for _ in 0..<2 {
             Thread.sleep(forTimeInterval: 0.02)
-            if let connected = tryConnectAndHandshake(socketPath: socketPath) {
-                return .connected(connected.fd, connected.hello)
+            let remaining = max(0.05, deadline.timeIntervalSinceNow)
+            switch tryConnectAndHandshake(socketPath: socketPath, timeoutSeconds: min(remaining, 0.5)) {
+            case .connected(let fd, let hello):
+                return .connected(fd, hello)
+            case .unauthorizedPeer:
+                return .failed(CaptureError.setupFailed(
+                    "refusing to connect to broker socket \(socketPath): peer UID does not match current user"
+                ))
+            case .unavailable:
+                break
             }
             lockState = CaptureAccess.probeLockState(environment: environment)
             if lockState != .heldByOther { break }
@@ -207,21 +237,39 @@ private func connectOrSpawnBroker(
     }
 
     // Wait for our spawned broker (or a concurrently spawned broker) to start listening.
-    let deadline = Date().addingTimeInterval(3.0)
     var delay: TimeInterval = 0.01
     var spawnedAgain = false
 
-    while Date() < deadline {
-        if let connected = tryConnectAndHandshake(socketPath: socketPath) {
-            return .connected(connected.fd, connected.hello)
+    while true {
+        let remaining = deadline.timeIntervalSinceNow
+        if remaining <= 0 { break }
+
+        switch tryConnectAndHandshake(socketPath: socketPath, timeoutSeconds: min(remaining, 1.0)) {
+        case .connected(let fd, let hello):
+            return .connected(fd, hello)
+        case .unauthorizedPeer:
+            return .failed(CaptureError.setupFailed(
+                "refusing to connect to broker socket \(socketPath): peer UID does not match current user"
+            ))
+        case .unavailable:
+            break
         }
+
         let state = CaptureAccess.probeLockState(environment: environment)
         switch state {
         case .heldByOther:
             // A legacy/direct process won the lock while we were starting.
             Thread.sleep(forTimeInterval: 0.02)
-            if let connected = tryConnectAndHandshake(socketPath: socketPath) {
-                return .connected(connected.fd, connected.hello)
+            let rem = max(0.05, deadline.timeIntervalSinceNow)
+            switch tryConnectAndHandshake(socketPath: socketPath, timeoutSeconds: min(rem, 0.5)) {
+            case .connected(let fd, let hello):
+                return .connected(fd, hello)
+            case .unauthorizedPeer:
+                return .failed(CaptureError.setupFailed(
+                    "refusing to connect to broker socket \(socketPath): peer UID does not match current user"
+                ))
+            case .unavailable:
+                break
             }
             if CaptureAccess.probeLockState(environment: environment) == .heldByOther {
                 return .legacyLockBusy
@@ -232,7 +280,7 @@ private func connectOrSpawnBroker(
             }
         case .free:
             // Previous broker might have finished an idle shutdown right as we connected; spawn once more.
-            if !spawnedAgain && Date().addingTimeInterval(0.3) < deadline {
+            if !spawnedAgain && remaining > 0.3 {
                 spawnedAgain = true
                 try? spawnDetachedBroker(
                     executablePath: currentExecutablePath(),
@@ -242,20 +290,42 @@ private func connectOrSpawnBroker(
                 )
             }
         }
-        Thread.sleep(forTimeInterval: delay)
+        let sleepTime = min(delay, max(0, deadline.timeIntervalSinceNow))
+        if sleepTime > 0 {
+            Thread.sleep(forTimeInterval: sleepTime)
+        }
         delay = min(delay * 1.4, 0.05)
     }
 
     return .failed(CaptureError.setupFailed("timed out connecting to capture-helper broker at \(socketPath)"))
 }
 
-private func tryConnectAndHandshake(socketPath: String) -> (fd: Int32, hello: BrokerHello)? {
+private func validateClientSocketPath(_ socketPath: String) -> Error? {
+    do {
+        _ = try BrokerWire.makeUnixAddress(path: socketPath)
+    } catch {
+        return CaptureError.setupFailed("\(error)")
+    }
+    var st = stat()
+    if Darwin.lstat(socketPath, &st) == 0 {
+        let fileType = st.st_mode & S_IFMT
+        if fileType != S_IFSOCK {
+            return CaptureError.setupFailed("refusing to use non-socket path as broker socket: \(socketPath)")
+        }
+        if st.st_uid != getuid() {
+            return CaptureError.setupFailed("refusing to use broker socket owned by another user: \(socketPath)")
+        }
+    }
+    return nil
+}
+
+private func tryConnectAndHandshake(socketPath: String, timeoutSeconds: Double) -> HandshakeAttempt {
     guard var addr = try? BrokerWire.makeUnixAddress(path: socketPath) else {
-        return nil
+        return .unavailable
     }
     let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
-    guard fd >= 0 else { return nil }
-    BrokerWire.configureSocketFD(fd)
+    guard fd >= 0 else { return .unavailable }
+    BrokerWire.configureSocketFD(fd, sendTimeoutSeconds: 10)
 
     let connectResult = withUnsafePointer(to: &addr) { ptr in
         ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
@@ -264,21 +334,32 @@ private func tryConnectAndHandshake(socketPath: String) -> (fd: Int32, hello: Br
     }
     guard connectResult == 0 else {
         Darwin.close(fd)
-        return nil
+        return .unavailable
     }
 
+    // Verify broker peer UID before accepting hello or sending any request/paths/env.
+    var peerUID: uid_t = 0
+    var peerGID: gid_t = 0
+    guard getpeereid(fd, &peerUID, &peerGID) == 0, peerUID == getuid() else {
+        Darwin.close(fd)
+        return .unauthorizedPeer
+    }
+
+    BrokerWire.setReceiveTimeout(fd, seconds: max(0.05, timeoutSeconds))
     do {
         let frame = try BrokerWire.readFrame(fd: fd, maxPayloadBytes: BrokerConfig.maxClientInboundFrameBytes)
         guard frame.type == .hello else {
             Darwin.close(fd)
-            return nil
+            return .unavailable
         }
         let hello = try JSONDecoder().decode(BrokerHello.self, from: frame.payload)
-        return (fd, hello)
+        // Clear receive timeout for normal streaming/recording sessions.
+        BrokerWire.setReceiveTimeout(fd, seconds: nil)
+        return .connected(fd, hello)
     } catch {
-        // Broker may have shut down from idle timeout right as we connected; let caller retry.
+        // Broker may have shut down from idle timeout right as we connected, or stalled; let caller retry within deadline.
         Darwin.close(fd)
-        return nil
+        return .unavailable
     }
 }
 
@@ -345,16 +426,17 @@ private func spawnDetachedBroker(
     source.resume()
 }
 
-private func handleLegacyLockBusy(_ config: Config) -> Never {
+private func handleBrokerUnavailable(_ config: Config, error: Error) -> Never {
     if config.command == .doctor {
-        // Run doctor directly so it preserves its exact report shape with capture_busy.
+        // Preserve doctor's structured JSON/human report shape with the broker error
+        // in window_enumeration without bypassing the broker to contact ScreenCaptureKit.
         let session = SessionIO.direct(config: config)
         Task {
-            let code = await runDoctor(config, session: session)
+            let code = await runDoctor(config, session: session, brokerError: error)
             exit(code)
         }
         dispatchMain()
     }
-    logError(CaptureError.captureBusy("another capture-helper command is using ScreenCaptureKit on this host; wait for it to finish"))
+    logError(error)
     exit(1)
 }

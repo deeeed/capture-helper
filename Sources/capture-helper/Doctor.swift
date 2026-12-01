@@ -41,16 +41,17 @@ struct DoctorCheck {
     }
 }
 
-func runDoctor(_ config: Config, session: SessionIO) async -> Int32 {
+func runDoctor(_ config: Config, session: SessionIO, brokerError: Error? = nil) async -> Int32 {
+    let launcherEnv = session.isBrokerSession ? ProcessInfo.processInfo.environment : session.environment
     let permissionsResult = config.requestPermissions || config.openPermissions
         ? runPermissionsWorkflow(
             request: config.requestPermissions || config.openPermissions,
             openSettings: config.openPermissions,
-            environment: session.environment,
+            environment: launcherEnv,
             session: session
         )
         : nil
-    let checks = await doctorChecks(config, session: session)
+    let checks = await doctorChecks(config, session: session, brokerError: brokerError, launcherEnv: launcherEnv)
     let ok = checks.allSatisfy { $0.ok || !$0.required }
     var result: [String: Any] = [
         "type": "doctor",
@@ -72,7 +73,7 @@ func runDoctor(_ config: Config, session: SessionIO) async -> Int32 {
             session.writeString("[\(status)] \(check.name) (\(check.code)) — \(check.message)\n")
         }
         if checks.contains(where: { $0.code == DoctorCode.screenRecordingDenied }) {
-            let hint = launcherPermissionHint(environment: session.environment)
+            let hint = launcherPermissionHint(environment: launcherEnv)
             if let target = hint["approvalTarget"] as? String {
                 session.writeString("\nScreen Recording (screenshots + screen video) is granted to the launching app (\(target)), not to capture-helper itself — that is why the permission prompt names your terminal/IDE/SSH agent. It gates screen capture, not your microphone.\n")
             }
@@ -90,7 +91,13 @@ func runDoctor(_ config: Config, session: SessionIO) async -> Int32 {
     return ok ? 0 : 1
 }
 
-func doctorChecks(_ config: Config, session: SessionIO) async -> [DoctorCheck] {
+func doctorChecks(
+    _ config: Config,
+    session: SessionIO,
+    brokerError: Error? = nil,
+    launcherEnv: [String: String]? = nil
+) async -> [DoctorCheck] {
+    let resolvedLauncherEnv = launcherEnv ?? (session.isBrokerSession ? ProcessInfo.processInfo.environment : session.environment)
     var checks: [DoctorCheck] = []
     let osVersion = ProcessInfo.processInfo.operatingSystemVersion
     let macOSOk = osVersion.majorVersion >= 13
@@ -142,11 +149,26 @@ func doctorChecks(_ config: Config, session: SessionIO) async -> [DoctorCheck] {
         details: [:]
     ))
 
-    checks.append(await windowEnumerationCheck(session: session))
+    if let brokerError {
+        let classification = classifyWindowEnumerationError(brokerError)
+        checks.append(DoctorCheck(
+            id: "window_enumeration",
+            name: "window enumeration",
+            ok: false,
+            code: classification.code,
+            required: true,
+            message: classification.message,
+            value: nil,
+            details: screenRecordingDetails(error: brokerError, code: classification.code, environment: resolvedLauncherEnv)
+        ))
+    } else {
+        checks.append(await windowEnumerationCheck(session: session, launcherEnv: resolvedLauncherEnv))
+    }
     return checks
 }
 
-func windowEnumerationCheck(session: SessionIO) async -> DoctorCheck {
+func windowEnumerationCheck(session: SessionIO, launcherEnv: [String: String]? = nil) async -> DoctorCheck {
+    let resolvedLauncherEnv = launcherEnv ?? (session.isBrokerSession ? ProcessInfo.processInfo.environment : session.environment)
     do {
         if !session.isBrokerSession {
             try CaptureAccess.acquire(environment: session.environment)
@@ -184,7 +206,7 @@ func windowEnumerationCheck(session: SessionIO) async -> DoctorCheck {
             required: true,
             message: classification.message,
             value: nil,
-            details: screenRecordingDetails(error: error, code: classification.code, environment: session.environment)
+            details: screenRecordingDetails(error: error, code: classification.code, environment: resolvedLauncherEnv)
         )
     }
 }

@@ -89,6 +89,129 @@ final class BrokerUnitTests: XCTestCase {
         session.onCancel { lateCalled = true }
         XCTAssertTrue(lateCalled)
     }
+
+    func testValidateAndUnlinkStaleSocketRefusesNonSocketsAndUnlinksOwnedSocket() throws {
+        let shortId = String(UUID().uuidString.prefix(8))
+        let baseDir = URL(fileURLWithPath: "/tmp/ch-unit-\(getuid())-\(shortId)")
+        try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: baseDir) }
+
+        // Regular file must not be unlinked.
+        let regularFile = baseDir.appendingPathComponent("regular").path
+        try Data("keep".utf8).write(to: URL(fileURLWithPath: regularFile))
+        XCTAssertThrowsError(try validateAndUnlinkStaleSocket(at: regularFile))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: regularFile))
+
+        // Directory must not be unlinked.
+        let subDir = baseDir.appendingPathComponent("dir").path
+        try FileManager.default.createDirectory(atPath: subDir, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try validateAndUnlinkStaleSocket(at: subDir))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: subDir))
+
+        // Symlink must not be unlinked.
+        let symlinkPath = baseDir.appendingPathComponent("link").path
+        try FileManager.default.createSymbolicLink(atPath: symlinkPath, withDestinationPath: regularFile)
+        XCTAssertThrowsError(try validateAndUnlinkStaleSocket(at: symlinkPath))
+        var st = stat()
+        XCTAssertEqual(lstat(symlinkPath, &st), 0)
+
+        // Owned Unix socket IS unlinked cleanly.
+        let sockPath = baseDir.appendingPathComponent("stale.sock").path
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        var addr = try BrokerWire.makeUnixAddress(path: sockPath)
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        XCTAssertEqual(rc, 0)
+        Darwin.close(fd)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sockPath))
+        XCTAssertNoThrow(try validateAndUnlinkStaleSocket(at: sockPath))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sockPath))
+    }
+
+    func testCaptureLimitsRejectsInvalidParameters() {
+        var cfg = Config()
+        XCTAssertNoThrow(try CaptureLimits.validate(cfg))
+
+        cfg.maxFps = 0
+        XCTAssertThrowsError(try CaptureLimits.validate(cfg))
+        cfg.maxFps = Int32.max
+        XCTAssertThrowsError(try CaptureLimits.validate(cfg))
+
+        cfg = Config()
+        cfg.maxSize = 1
+        XCTAssertThrowsError(try CaptureLimits.validate(cfg))
+        cfg.maxSize = 100_000
+        XCTAssertThrowsError(try CaptureLimits.validate(cfg))
+
+        cfg = Config()
+        cfg.durationSeconds = .infinity
+        XCTAssertThrowsError(try CaptureLimits.validate(cfg))
+        cfg.durationSeconds = -5
+        XCTAssertThrowsError(try CaptureLimits.validate(cfg))
+    }
+
+    func testSessionIOStdinOverflowCancelsSession() async {
+        let errBox = LockedData()
+        let session = SessionIO(
+            config: Config(),
+            cwd: "/tmp",
+            environment: [:],
+            executablePath: "/usr/local/bin/capture-helper",
+            isBrokerSession: true,
+            stdoutHandler: { _ in },
+            stderrHandler: { errBox.append($0) }
+        )
+
+        let oversized = Data(repeating: UInt8(ascii: "x"), count: SessionIO.maxStdinBufferBytes + 64)
+        session.feedStdinData(oversized)
+
+        XCTAssertTrue(session.isCancelled)
+        let errText = String(data: errBox.data, encoding: .utf8) ?? ""
+        XCTAssertTrue(errText.contains("\"stdin_overflow\""), errText)
+        let line = await session.nextStdinLine()
+        XCTAssertNil(line)
+    }
+
+    func testSessionIONextStdinLineWakesOnTaskCancellation() async {
+        let session = SessionIO(
+            config: Config(),
+            cwd: "/tmp",
+            environment: [:],
+            executablePath: "/usr/local/bin/capture-helper",
+            isBrokerSession: true,
+            stdoutHandler: { _ in },
+            stderrHandler: { _ in }
+        )
+
+        let readerTask = Task<String?, Never> {
+            await session.nextStdinLine()
+        }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        readerTask.cancel()
+        let result = await readerTask.value
+        XCTAssertNil(result)
+    }
+
+    func testActiveRecordingPathsReservesCanonicalOutputAndSidecar() throws {
+        let shortId = String(UUID().uuidString.prefix(8))
+        let outViaTmp = URL(fileURLWithPath: "/tmp/ch-res-\(shortId).mp4")
+        let outViaPrivateTmp = URL(fileURLWithPath: "/private/tmp/ch-res-\(shortId).mp4")
+        let sidecarPath = URL(fileURLWithPath: "/tmp/ch-res-\(shortId).mp4.timing.json")
+
+        let keys = try ActiveRecordingPaths.reserve(outputURL: outViaTmp)
+        defer { ActiveRecordingPaths.release(keys) }
+
+        XCTAssertThrowsError(try ActiveRecordingPaths.reserve(outputURL: outViaPrivateTmp))
+        XCTAssertThrowsError(try ActiveRecordingPaths.reserve(outputURL: sidecarPath))
+
+        ActiveRecordingPaths.release(keys)
+        let reacquired = try ActiveRecordingPaths.reserve(outputURL: outViaPrivateTmp)
+        ActiveRecordingPaths.release(reacquired)
+    }
 }
 
 private final class LockedData: @unchecked Sendable {

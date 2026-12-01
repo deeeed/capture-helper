@@ -107,10 +107,11 @@ final class CaptureController: @unchecked Sendable {
     }
 
     func addWindowCapture(name: String, window: SCWindow) async throws -> WindowSlot {
+        try CaptureLimits.validate(config)
         let index = try reserveIndex()
 
-        let srcW = Int(window.frame.width)
-        let srcH = Int(window.frame.height)
+        let srcW = max(2, Int(window.frame.width))
+        let srcH = max(2, Int(window.frame.height))
         let scale = min(Double(config.maxSize) / Double(max(srcW, srcH)), 1.0)
         let outW = max(2, Int(Double(srcW) * scale) & ~1)
         let outH = max(2, Int(Double(srcH) * scale) & ~1)
@@ -172,6 +173,7 @@ final class CaptureController: @unchecked Sendable {
 
     /// Test hook counterpart of addWindowCapture: synthetic frames, then a simulated stream interruption.
     func addSimulatedWindowCapture(frames: Int) throws -> WindowSlot {
+        try CaptureLimits.validate(config)
         let index = try reserveIndex()
         let vtSession = try makeCompressionSession(
             width: simulatedFrameWidth,
@@ -300,7 +302,8 @@ private func makeCompressionSession(width outW: Int, height outH: Int, maxFps: I
     VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
     VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
     VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: 500_000 as CFNumber)
-    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (maxFps * 2) as CFNumber)
+    let keyFrameInterval = max(Int64(1), Int64(maxFps) * 2)
+    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: keyFrameInterval as CFNumber)
     VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
     VTCompressionSessionPrepareToEncodeFrames(session)
     return session
@@ -353,8 +356,8 @@ final class CaptureDelegate: NSObject, SCStreamOutput, @unchecked Sendable {
         self.windowIndex = windowIndex
         self.framed = framed
         self.session = session
-        self.keyFrameInterval = Int64(maxFps) * 2
-        self.minEncodeInterval = CMTime(value: 1, timescale: maxFps)
+        self.keyFrameInterval = max(Int64(1), Int64(maxFps) * 2)
+        self.minEncodeInterval = CMTime(value: 1, timescale: max(1, maxFps))
         super.init()
     }
 

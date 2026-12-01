@@ -61,6 +61,7 @@ func runCapture(_ config: Config, session: SessionIO) async -> Int32 {
     }
 
     let completion = CaptureCompletion()
+    defer { session.finishStdin() }
     let controller = CaptureController(config: config, session: session) { code in
         _ = completion.complete(with: code)
     }

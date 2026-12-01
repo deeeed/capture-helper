@@ -5,6 +5,57 @@ import CoreMedia
 import Foundation
 import ScreenCaptureKit
 
+enum ActiveRecordingPaths {
+    private static let lock = NSLock()
+    private static var reserved: Set<String> = []
+
+    static func reserve(outputURL: URL) throws -> [String] {
+        let keys = canonicalKeys(for: outputURL)
+        return try lock.withLock {
+            for key in keys where reserved.contains(key) {
+                throw CaptureError.recordFailed("output path is already being recorded by another active session: \(outputURL.path)")
+            }
+            for key in keys {
+                reserved.insert(key)
+            }
+            return keys
+        }
+    }
+
+    static func release(_ keys: [String]) {
+        lock.withLock {
+            for key in keys {
+                reserved.remove(key)
+            }
+        }
+    }
+
+    static func canonicalKeys(for outputURL: URL) -> [String] {
+        let canonicalOut = canonicalPath(for: outputURL)
+        let timingURL = URL(fileURLWithPath: outputURL.path + ".timing.json")
+        let canonicalTiming = canonicalPath(for: timingURL)
+        return canonicalOut == canonicalTiming ? [canonicalOut] : [canonicalOut, canonicalTiming]
+    }
+
+    private static func canonicalPath(for url: URL) -> String {
+        let standardized = url.standardizedFileURL
+        var missingComponents: [String] = []
+        var current = standardized
+        let fm = FileManager.default
+        while !fm.fileExists(atPath: current.path) {
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { break }
+            missingComponents.append(current.lastPathComponent)
+            current = parent
+        }
+        var resolved = current.resolvingSymlinksInPath()
+        for component in missingComponents.reversed() {
+            resolved.appendPathComponent(component)
+        }
+        return resolved.standardizedFileURL.path
+    }
+}
+
 func runRecord(_ config: Config, session: SessionIO) async throws -> Int32 {
     guard let outputPath = config.outputPath else {
         throw CaptureError.targetRequired("record requires --output PATH")
@@ -12,8 +63,12 @@ func runRecord(_ config: Config, session: SessionIO) async throws -> Int32 {
     guard config.initialWindowId != nil || config.initialPid != nil || !config.initialNames.isEmpty else {
         throw CaptureError.targetRequired("record requires --window-id, --pid, or --window-name")
     }
+    try CaptureLimits.validate(config)
 
     let outputURL = session.resolveURL(for: outputPath)
+    let reservedPaths = try ActiveRecordingPaths.reserve(outputURL: outputURL)
+    defer { ActiveRecordingPaths.release(reservedPaths) }
+
     let outputDir = outputURL.deletingLastPathComponent().path
     let fm = FileManager.default
     if !fm.fileExists(atPath: outputDir) {
@@ -62,6 +117,7 @@ func runRecord(_ config: Config, session: SessionIO) async throws -> Int32 {
         maxFps: config.maxFps,
         session: session
     )
+    defer { delegate.clearStopHandler() }
     let queue = DispatchQueue(label: "record-writer-\(delegate.recordingId)")
     start["recording_id"] = delegate.recordingId
     start["width"] = outW
@@ -215,13 +271,16 @@ private final class NativeRecordDelegate: NSObject, SCStreamOutput, SCStreamDele
             throw CaptureError.recordFailed("AVAssetWriter setup failed: \(error.localizedDescription)")
         }
 
+        let pixels = Int64(width) * Int64(height)
+        let averageBitRate = Int(min(max(pixels * 6, 500_000), 100_000_000))
+        let maxKeyFrameInterval = Int(max(Int64(1), Int64(maxFps) * 2))
         let settings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
             AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: max(width * height * 6, 500_000),
-                AVVideoMaxKeyFrameIntervalKey: Int(maxFps) * 2,
+                AVVideoAverageBitRateKey: averageBitRate,
+                AVVideoMaxKeyFrameIntervalKey: maxKeyFrameInterval,
                 AVVideoProfileLevelKey: AVVideoProfileLevelH264BaselineAutoLevel
             ]
         ]
@@ -268,6 +327,10 @@ private final class NativeRecordDelegate: NSObject, SCStreamOutput, SCStreamDele
         if alreadyStopped {
             handler()
         }
+    }
+
+    func clearStopHandler() {
+        stopLock.withLock { stopHandler = nil }
     }
 
     func streamFailure() -> Error? {
@@ -420,6 +483,9 @@ private final class NativeRecordDelegate: NSObject, SCStreamOutput, SCStreamDele
         }
         guard !didFinish else { return }
         didFinish = true
+        stopSnapshots()
+        clearStopHandler()
+        latestFrameLock.withLock { latestPixelBuffer = nil }
         if let firstPts {
             writer.endSession(atSourceTime: CMTimeSubtract(CMClockGetTime(CMClockGetHostTimeClock()), firstPts))
         }
@@ -440,6 +506,9 @@ private final class NativeRecordDelegate: NSObject, SCStreamOutput, SCStreamDele
 
     func cancel() {
         didFinish = true
+        stopSnapshots()
+        clearStopHandler()
+        latestFrameLock.withLock { latestPixelBuffer = nil }
         writer.cancelWriting()
     }
 }
@@ -669,7 +738,7 @@ private func waitForRecordStop(
 
     let state = StopState()
     let firstFrameTimedOut = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-        let finish: @Sendable (Bool) -> Void = { timedOut in
+        let finish: @Sendable (Bool) -> Void = { [weak delegate] timedOut in
             state.lock.lock()
             guard !state.didResume else {
                 state.lock.unlock()
@@ -682,7 +751,8 @@ private func waitForRecordStop(
             state.firstFrameTimer = nil
             state.lock.unlock()
 
-            delegate.stopSnapshots()
+            delegate?.stopSnapshots()
+            delegate?.clearStopHandler()
             timer?.cancel()
             firstFrameTimer?.cancel()
             continuation.resume(returning: timedOut)
@@ -692,8 +762,8 @@ private func waitForRecordStop(
         let timerQueue = DispatchQueue(label: "record-timers-\(delegate.recordingId)")
         let firstFrameTimer = DispatchSource.makeTimerSource(queue: timerQueue)
         firstFrameTimer.schedule(deadline: .now() + 3)
-        firstFrameTimer.setEventHandler {
-            if !delegate.hasWrittenFrame { finish(true) }
+        firstFrameTimer.setEventHandler { [weak delegate] in
+            if delegate?.hasWrittenFrame != true { finish(true) }
         }
 
         let durationTimer: DispatchSourceTimer?

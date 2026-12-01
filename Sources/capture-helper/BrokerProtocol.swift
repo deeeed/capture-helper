@@ -224,4 +224,35 @@ enum BrokerWire {
             _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         }
     }
+
+    static func setReceiveTimeout(_ fd: Int32, seconds: Double?) {
+        var tv: timeval
+        if let seconds, seconds > 0 {
+            let whole = Int(seconds)
+            let micros = Int32((seconds - Double(whole)) * 1_000_000)
+            tv = timeval(tv_sec: whole, tv_usec: max(0, micros))
+        } else {
+            tv = timeval(tv_sec: 0, tv_usec: 0)
+        }
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    }
+}
+
+enum CaptureLimits {
+    static let minFps: Int32 = 1
+    static let maxFps: Int32 = 240
+    static let minSize: Int = 2
+    static let maxSize: Int = 16_384
+
+    static func validate(_ config: Config) throws {
+        guard config.maxFps >= minFps && config.maxFps <= maxFps else {
+            throw CaptureError.setupFailed("invalid --max-fps \(config.maxFps): must be between \(minFps) and \(maxFps)")
+        }
+        guard config.maxSize >= minSize && config.maxSize <= maxSize else {
+            throw CaptureError.setupFailed("invalid --max-size \(config.maxSize): must be between \(minSize) and \(maxSize)")
+        }
+        if let duration = config.durationSeconds, (!duration.isFinite || duration <= 0) {
+            throw CaptureError.setupFailed("invalid --duration \(duration): must be a finite positive number")
+        }
+    }
 }

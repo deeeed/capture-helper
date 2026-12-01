@@ -77,6 +77,7 @@ private final class BrokerClientConnection: @unchecked Sendable {
             fdLock.lock()
             closed = true
             writerFinished = true
+            onDisconnect = nil
             let shutdownFD = fd
             if shutdownFD >= 0 {
                 _ = Darwin.shutdown(shutdownFD, SHUT_RDWR)
@@ -91,6 +92,7 @@ private final class BrokerClientConnection: @unchecked Sendable {
             fdLock.lock()
             closed = true
             writerFinished = true
+            onDisconnect = nil
             let shutdownFD = fd
             if shutdownFD >= 0 {
                 _ = Darwin.shutdown(shutdownFD, SHUT_RDWR)
@@ -111,12 +113,20 @@ private final class BrokerClientConnection: @unchecked Sendable {
         let handler: (() -> Void)? = fdLock.withLock {
             if closed { return nil }
             closed = true
+            let callback = onDisconnect
+            onDisconnect = nil
             if fd >= 0 {
                 _ = Darwin.shutdown(fd, SHUT_RDWR)
             }
-            return onDisconnect
+            return callback
         }
-        handler?()
+        if let handler {
+            // Always run disconnect cleanup asynchronously off the caller's thread so an
+            // overflow inside an encoder callback can never deadlock on CaptureDelegate.encodeLock.
+            DispatchQueue.global(qos: .userInitiated).async {
+                handler()
+            }
+        }
     }
 
     private func closeFDIfReadyLocked() {
@@ -167,8 +177,9 @@ final class BrokerServer: @unchecked Sendable {
                 try FileManager.default.createDirectory(atPath: parentDir, withIntermediateDirectories: true)
             }
 
-            // Safe to unlink a stale socket now that we hold the exclusive host lock.
-            _ = Darwin.unlink(socketPath)
+            // Safe to unlink a stale socket now that we hold the exclusive host lock,
+            // but refuse to unlink non-socket paths (regular files, directories, symlinks, other owners).
+            try validateAndUnlinkStaleSocket(at: socketPath)
 
             let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
             guard fd >= 0 else {
@@ -351,6 +362,17 @@ final class BrokerServer: @unchecked Sendable {
             return
         }
 
+        do {
+            try CaptureLimits.validate(request.config)
+        } catch {
+            let errData = jsonLineData(errorObject(error))
+            _ = connection.sendImmediate(type: .stderr, payload: errData)
+            connection.sendExitAndClose(exitCode: 1)
+            handedOffToTask = true
+            finishConnection(id: id)
+            return
+        }
+
         let session = SessionIO(
             config: request.config,
             cwd: request.cwd,
@@ -365,9 +387,9 @@ final class BrokerServer: @unchecked Sendable {
             }
         )
 
-        connection.setDisconnectHandler {
-            session.finishStdin()
-            session.cancel()
+        connection.setDisconnectHandler { [weak session] in
+            session?.finishStdin()
+            session?.cancel()
         }
 
         let alreadyShuttingDown = stateLock.withLock { () -> Bool in
@@ -384,6 +406,7 @@ final class BrokerServer: @unchecked Sendable {
         let sessionTask = Task { [self] in
             let exitCode = await executeCommand(request.config, session: session)
             sessionCompleted.set()
+            session.finishStdin()
             connection.sendExitAndClose(exitCode: exitCode)
             self.finishConnection(id: id)
         }
@@ -492,6 +515,24 @@ private final class LockedFlag: @unchecked Sendable {
 
     func set() {
         lock.withLock { flag = true }
+    }
+}
+
+func validateAndUnlinkStaleSocket(at socketPath: String) throws {
+    var st = stat()
+    if Darwin.lstat(socketPath, &st) == 0 {
+        let fileType = st.st_mode & S_IFMT
+        guard fileType == S_IFSOCK else {
+            throw CaptureError.setupFailed("refusing to remove non-socket path at broker socket location: \(socketPath)")
+        }
+        guard st.st_uid == getuid() else {
+            throw CaptureError.setupFailed("refusing to remove broker socket owned by another user: \(socketPath)")
+        }
+        guard Darwin.unlink(socketPath) == 0 else {
+            throw CaptureError.setupFailed("cannot remove stale broker socket \(socketPath): \(String(cString: strerror(errno)))")
+        }
+    } else if errno != ENOENT {
+        throw CaptureError.setupFailed("cannot inspect broker socket path \(socketPath): \(String(cString: strerror(errno)))")
     }
 }
 

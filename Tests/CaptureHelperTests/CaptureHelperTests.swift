@@ -727,6 +727,100 @@ final class CaptureHelperTests: XCTestCase {
         try waitForBrokerIdleExit(dir: dir, socketPath: socketPath)
     }
 
+    func testConcurrentRecordRejectsDuplicateOutputPathWithoutClobberingFirst() throws {
+        let dir = try makeTempDirectory()
+        let (env, socketPath) = makeBrokerEnvironment(dir, idleTimeout: 0.4)
+        var simEnv = env
+        simEnv["CAPTURE_HELPER_TEST_INTERRUPT_AFTER_FRAMES"] = "10000"
+
+        let sharedOutput = dir.appendingPathComponent("shared.mp4").path
+        let log1 = dir.appendingPathComponent("dup1.jsonl")
+        let in1 = Pipe()
+
+        let rec1 = try startBackgroundHelper(
+            arguments: ["record", "--framed", "--window-id", "1", "--output", sharedOutput],
+            environment: simEnv,
+            stdin: in1,
+            stderrLog: log1
+        )
+        try waitUntil(timeout: 5) { (try? String(contentsOf: log1).contains("\"record_ready\"")) == true }
+
+        // A second concurrent recording targeting the same output path must fail cleanly without clobbering rec1.
+        let rec2 = try runCommand(
+            executableURL: helperURL(),
+            arguments: ["record", "--window-id", "2", "--output", sharedOutput],
+            environment: simEnv
+        )
+        XCTAssertEqual(rec2.status, 1, rec2.stderr)
+        let err = try parseFirstJSONLine(rec2.stderr)
+        XCTAssertEqual(err["code"] as? String, "record_failed")
+        XCTAssertTrue((err["message"] as? String ?? "").contains("already being recorded"), rec2.stderr)
+        XCTAssertTrue(rec1.isRunning, "duplicate output rejection must not disrupt the first recording")
+
+        in1.fileHandleForWriting.write(Data("stop\n".utf8))
+        in1.fileHandleForWriting.closeFile()
+        try waitUntil(timeout: 5) { !rec1.isRunning }
+        let log1Text = try String(contentsOf: log1)
+        XCTAssertEqual(rec1.terminationStatus, 0, log1Text)
+        let events1 = try parseJSONEvents(log1Text)
+        XCTAssertEqual(events1.last?["type"] as? String, "record_complete")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sharedOutput))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sharedOutput + ".timing.json"))
+
+        try waitForBrokerIdleExit(dir: dir, socketPath: socketPath)
+    }
+
+    func testDoctorReportsStructuredFailureWhenBrokerCannotStart() throws {
+        let dir = try makeTempDirectory()
+        let (env, socketPath) = makeBrokerEnvironment(dir, idleTimeout: 0.4)
+        // Place a regular file at the socket path so broker startup must refuse to unlink it.
+        try Data("do-not-delete".utf8).write(to: URL(fileURLWithPath: socketPath))
+
+        let doctor = try runCommand(executableURL: helperURL(), arguments: ["doctor", "--json"], environment: env)
+        XCTAssertEqual(doctor.status, 1, doctor.stdout)
+        let report = try parseJSONObject(doctor.stdout)
+        XCTAssertEqual(report["ok"] as? Bool, false)
+        let checks = try XCTUnwrap(report["checks"] as? [[String: Any]])
+        let enumeration = try XCTUnwrap(checks.first { ($0["id"] as? String) == "window_enumeration" })
+        XCTAssertEqual(enumeration["ok"] as? Bool, false)
+        XCTAssertEqual(enumeration["code"] as? String, "setup_failed")
+        let summary = try XCTUnwrap(report["summary"] as? [String: Any])
+        XCTAssertTrue((summary["requiredFailureCodes"] as? [String])?.contains("setup_failed") == true)
+        XCTAssertEqual(try String(contentsOfFile: socketPath, encoding: .utf8), "do-not-delete")
+    }
+
+    func testDirectModeStreamExitsCleanlyOnStdoutBrokenPipe() throws {
+        let dir = try makeTempDirectory()
+        var env = directAccessEnvironment(dir)
+        env["CAPTURE_HELPER_TEST_INTERRUPT_AFTER_FRAMES"] = "10000"
+
+        let stdoutPipe = Pipe()
+        let stderrLog = dir.appendingPathComponent("epipe.jsonl")
+        FileManager.default.createFile(atPath: stderrLog.path, contents: nil)
+        let stderrHandle = try FileHandle(forWritingTo: stderrLog)
+        let process = Process()
+        process.executableURL = helperURL()
+        process.arguments = ["stream", "--framed", "--window-id", "1"]
+        process.environment = env
+        process.standardInput = Pipe() // keep stdin open so only stdout EPIPE stops it
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrHandle
+        try process.run()
+        addTeardownBlock {
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            process.waitUntilExit()
+            try? stderrHandle.close()
+        }
+
+        // Read first bytes, then close the downstream stdout reader to trigger EPIPE.
+        let chunk = stdoutPipe.fileHandleForReading.availableData
+        XCTAssertFalse(chunk.isEmpty)
+        stdoutPipe.fileHandleForReading.closeFile()
+
+        try waitUntil(timeout: 3) { !process.isRunning }
+        XCTAssertEqual(process.terminationStatus, 0)
+    }
+
     private func accessEnvironment(_ dir: URL) -> [String: String] {
         var environment = ProcessInfo.processInfo.environment
         environment["CAPTURE_HELPER_TEST_ACCESS_PATH"] = dir.appendingPathComponent("access.lock").path

@@ -2,6 +2,8 @@ import Darwin
 import Foundation
 
 final class SessionIO: @unchecked Sendable {
+    static let maxStdinBufferBytes = 1024 * 1024
+
     let config: Config
     let cwd: String
     let environment: [String: String]
@@ -14,8 +16,10 @@ final class SessionIO: @unchecked Sendable {
     private let stdinLock = NSLock()
     private var stdinBuffer = Data()
     private var stdinLines: [String] = []
+    private var queuedStdinBytes = 0
     private var stdinEOF = false
-    private var stdinWaiters: [CheckedContinuation<String?, Never>] = []
+    private var nextWaiterID: UInt64 = 0
+    private var stdinWaiters: [(id: UInt64, continuation: CheckedContinuation<String?, Never>)] = []
 
     private let cancelLock = NSLock()
     private var cancelled = false
@@ -40,8 +44,13 @@ final class SessionIO: @unchecked Sendable {
     }
 
     static func direct(config: Config) -> SessionIO {
+        final class WeakSessionBox: @unchecked Sendable {
+            weak var session: SessionIO?
+        }
+
         let outLock = NSLock()
         let errLock = NSLock()
+        let box = WeakSessionBox()
         let session = SessionIO(
             config: config,
             cwd: FileManager.default.currentDirectoryPath,
@@ -49,8 +58,14 @@ final class SessionIO: @unchecked Sendable {
             executablePath: currentExecutablePath(),
             isBrokerSession: false,
             stdoutHandler: { data in
-                outLock.withLock {
-                    _ = writeAllFD(STDOUT_FILENO, data: data)
+                let ok = outLock.withLock {
+                    writeAllFD(STDOUT_FILENO, data: data)
+                }
+                if !ok {
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        box.session?.finishStdin()
+                        box.session?.cancel()
+                    }
                 }
             },
             stderrHandler: { data in
@@ -59,6 +74,7 @@ final class SessionIO: @unchecked Sendable {
                 }
             }
         )
+        box.session = session
         return session
     }
 
@@ -184,19 +200,38 @@ final class SessionIO: @unchecked Sendable {
     func feedStdinData(_ data: Data) {
         guard !data.isEmpty else { return }
         var toResume: [(CheckedContinuation<String?, Never>, String?)] = []
+        var overflowed = false
+
         stdinLock.lock()
         if !stdinEOF {
-            stdinBuffer.append(data)
-            while let newlineIndex = stdinBuffer.firstIndex(of: 0x0A) {
-                let lineData = stdinBuffer.prefix(upTo: newlineIndex)
-                stdinBuffer.removeSubrange(...newlineIndex)
-                var line = String(decoding: lineData, as: UTF8.self)
-                if line.hasSuffix("\r") { line.removeLast() }
-                if !stdinWaiters.isEmpty {
+            if queuedStdinBytes + data.count > SessionIO.maxStdinBufferBytes {
+                overflowed = true
+                stdinEOF = true
+                stdinBuffer.removeAll(keepingCapacity: false)
+                stdinLines.removeAll(keepingCapacity: false)
+                queuedStdinBytes = 0
+                while !stdinWaiters.isEmpty {
                     let waiter = stdinWaiters.removeFirst()
-                    toResume.append((waiter, line))
-                } else {
-                    stdinLines.append(line)
+                    toResume.append((waiter.continuation, nil))
+                }
+            } else {
+                stdinBuffer.append(data)
+                queuedStdinBytes += data.count
+                while let newlineIndex = stdinBuffer.firstIndex(of: 0x0A) {
+                    let lineData = stdinBuffer.prefix(upTo: newlineIndex)
+                    let consumed = newlineIndex - stdinBuffer.startIndex + 1
+                    stdinBuffer.removeSubrange(...newlineIndex)
+                    var line = String(decoding: lineData, as: UTF8.self)
+                    if line.hasSuffix("\r") { line.removeLast() }
+                    if !stdinWaiters.isEmpty {
+                        queuedStdinBytes = max(0, queuedStdinBytes - consumed)
+                        let waiter = stdinWaiters.removeFirst()
+                        toResume.append((waiter.continuation, line))
+                    } else {
+                        // Account for stored line bytes; drop separator overhead cleanly.
+                        queuedStdinBytes = max(0, queuedStdinBytes - consumed) + line.utf8.count
+                        stdinLines.append(line)
+                    }
                 }
             }
         }
@@ -204,6 +239,14 @@ final class SessionIO: @unchecked Sendable {
 
         for (waiter, line) in toResume {
             waiter.resume(returning: line)
+        }
+
+        if overflowed {
+            logErrorMessage(
+                code: "stdin_overflow",
+                message: "stdin buffer exceeded \(SessionIO.maxStdinBufferBytes) bytes; closing session"
+            )
+            cancel()
         }
     }
 
@@ -213,19 +256,22 @@ final class SessionIO: @unchecked Sendable {
         if !stdinEOF {
             stdinEOF = true
             if !stdinBuffer.isEmpty {
+                let consumed = stdinBuffer.count
                 var line = String(decoding: stdinBuffer, as: UTF8.self)
                 stdinBuffer.removeAll(keepingCapacity: false)
                 if line.hasSuffix("\r") { line.removeLast() }
                 if !stdinWaiters.isEmpty {
+                    queuedStdinBytes = max(0, queuedStdinBytes - consumed)
                     let waiter = stdinWaiters.removeFirst()
-                    toResume.append((waiter, line))
+                    toResume.append((waiter.continuation, line))
                 } else {
+                    queuedStdinBytes = max(0, queuedStdinBytes - consumed) + line.utf8.count
                     stdinLines.append(line)
                 }
             }
             while !stdinWaiters.isEmpty {
                 let waiter = stdinWaiters.removeFirst()
-                toResume.append((waiter, nil))
+                toResume.append((waiter.continuation, nil))
             }
         }
         stdinLock.unlock()
@@ -236,21 +282,36 @@ final class SessionIO: @unchecked Sendable {
     }
 
     func nextStdinLine() async -> String? {
-        await withCheckedContinuation { continuation in
-            stdinLock.lock()
-            if !stdinLines.isEmpty {
-                let line = stdinLines.removeFirst()
+        if Task.isCancelled { return nil }
+        let waiterID: UInt64 = stdinLock.withLock {
+            nextWaiterID &+= 1
+            return nextWaiterID
+        }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                stdinLock.lock()
+                if !stdinLines.isEmpty {
+                    let line = stdinLines.removeFirst()
+                    queuedStdinBytes = max(0, queuedStdinBytes - line.utf8.count)
+                    stdinLock.unlock()
+                    continuation.resume(returning: line)
+                    return
+                }
+                if stdinEOF || Task.isCancelled {
+                    stdinLock.unlock()
+                    continuation.resume(returning: nil)
+                    return
+                }
+                stdinWaiters.append((id: waiterID, continuation: continuation))
                 stdinLock.unlock()
-                continuation.resume(returning: line)
-                return
             }
-            if stdinEOF {
-                stdinLock.unlock()
-                continuation.resume(returning: nil)
-                return
+        } onCancel: {
+            let cancelledContinuation: CheckedContinuation<String?, Never>? = stdinLock.withLock {
+                guard let idx = stdinWaiters.firstIndex(where: { $0.id == waiterID }) else { return nil }
+                return stdinWaiters.remove(at: idx).continuation
             }
-            stdinWaiters.append(continuation)
-            stdinLock.unlock()
+            cancelledContinuation?.resume(returning: nil)
         }
     }
 
@@ -260,6 +321,7 @@ final class SessionIO: @unchecked Sendable {
         defer { stdinLock.unlock() }
         let lines = stdinLines
         stdinLines.removeAll(keepingCapacity: false)
+        queuedStdinBytes = stdinBuffer.count
         return lines
     }
 

@@ -106,16 +106,16 @@ func parseArgs(_ args: [String] = CommandLine.arguments) -> Config {
             i += 1; guard i < args.count, let value = UInt32(args[i]) else { exitUsage() }
             cfg.initialWindowId = value
         case "--max-fps":
-            i += 1; guard i < args.count, let value = Int32(args[i]), value > 0 else { exitUsage() }
+            i += 1; guard i < args.count, let value = Int32(args[i]), value >= CaptureLimits.minFps, value <= CaptureLimits.maxFps else { exitUsage() }
             cfg.maxFps = value
         case "--max-size":
-            i += 1; guard i < args.count, let value = Int(args[i]), value > 0 else { exitUsage() }
+            i += 1; guard i < args.count, let value = Int(args[i]), value >= CaptureLimits.minSize, value <= CaptureLimits.maxSize else { exitUsage() }
             cfg.maxSize = value
         case "--output", "-o":
             i += 1; guard i < args.count else { exitUsage() }
             cfg.outputPath = args[i]
         case "--duration":
-            i += 1; guard i < args.count, let value = Double(args[i]), value > 0 else { exitUsage() }
+            i += 1; guard i < args.count, let value = Double(args[i]), value.isFinite, value > 0 else { exitUsage() }
             cfg.durationSeconds = value
         case "--ffmpeg":
             i += 1; guard i < args.count else { exitUsage() }
