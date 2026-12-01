@@ -53,33 +53,33 @@ func allWindowObjects() async throws -> [[String: Any]] {
     return allWindows.map { windowObject($0, onScreenIds: onScreenIds) }
 }
 
-func listAllWindows(jsonLines: Bool, human: Bool = false) async throws {
-    let windows = filterWindowObjects(try await allWindowObjects())
-    if human {
-        printWindowTable(windows)
-    } else if jsonLines {
+func listAllWindows(config: Config, session: SessionIO) async throws {
+    let windows = filterWindowObjects(try await allWindowObjects(), config: config)
+    if !config.json {
+        printWindowTable(windows, config: config, session: session)
+    } else if config.legacyJsonLines {
         for window in windows {
-            emitJSONLine(window)
+            session.emitJSONLine(window)
         }
     } else {
-        emitJSONObject(["type": "windows", "windows": windows, "count": windows.count])
+        session.emitJSONObject(["type": "windows", "windows": windows, "count": windows.count])
     }
 }
 
-func filterWindowObjects(_ windows: [[String: Any]]) -> [[String: Any]] {
+func filterWindowObjects(_ windows: [[String: Any]], config: Config) -> [[String: Any]] {
     windows.filter { window in
-        if Runtime.config.listOnScreenOnly && (window["onScreen"] as? Bool) != true {
+        if config.listOnScreenOnly && (window["onScreen"] as? Bool) != true {
             return false
         }
-        if Runtime.config.listCapturableOnly && !isLikelyCapturable(window) {
+        if config.listCapturableOnly && !isLikelyCapturable(window) {
             return false
         }
-        if let appName = Runtime.config.initialAppName, (window["app"] as? String) != appName {
+        if let appName = config.initialAppName, (window["app"] as? String) != appName {
             return false
         }
-        if !Runtime.config.initialNames.isEmpty {
+        if !config.initialNames.isEmpty {
             let title = window["title"] as? String ?? ""
-            if !Runtime.config.initialNames.contains(where: { title.localizedCaseInsensitiveContains($0) }) {
+            if !config.initialNames.contains(where: { title.localizedCaseInsensitiveContains($0) }) {
                 return false
             }
         }
@@ -95,7 +95,7 @@ func isLikelyCapturable(_ window: [String: Any]) -> Bool {
     return width > 100 && height > 100 && layer == 0 && ratio < 10
 }
 
-func printWindowTable(_ windows: [[String: Any]]) {
+func printWindowTable(_ windows: [[String: Any]], config: Config, session: SessionIO) {
     let capturable = windows.filter { window in
         isLikelyCapturable(window)
     }.sorted { lhs, rhs in
@@ -107,9 +107,9 @@ func printWindowTable(_ windows: [[String: Any]]) {
         return lhsArea > rhsArea
     }
 
-    writeString("capture-helper windows: \(windows.count) total, \(capturable.count) likely capturable\n")
-    writeString("ID        PID       SCREEN  SIZE        APP                         TITLE\n")
-    writeString("--------  --------  ------  ----------  --------------------------  ------------------------------\n")
+    session.writeString("capture-helper windows: \(windows.count) total, \(capturable.count) likely capturable\n")
+    session.writeString("ID        PID       SCREEN  SIZE        APP                         TITLE\n")
+    session.writeString("--------  --------  ------  ----------  --------------------------  ------------------------------\n")
 
     for window in capturable.prefix(80) {
         let id = "\(window["id"] as? Int ?? 0)"
@@ -120,18 +120,18 @@ func printWindowTable(_ windows: [[String: Any]]) {
         let size = "\(width)x\(height)"
         let app = truncate(window["app"] as? String ?? "", to: 26)
         let title = truncate(window["title"] as? String ?? "", to: 60)
-        writeString("\(pad(id, 8))  \(pad(pid, 8))  \(pad(screen, 6))  \(pad(size, 10))  \(pad(app, 26))  \(title)\n")
+        session.writeString("\(pad(id, 8))  \(pad(pid, 8))  \(pad(screen, 6))  \(pad(size, 10))  \(pad(app, 26))  \(title)\n")
     }
 
     if capturable.count > 80 {
-        writeString("… \(capturable.count - 80) more likely capturable windows omitted; use --json for complete output.\n")
+        session.writeString("… \(capturable.count - 80) more likely capturable windows omitted; use --json for complete output.\n")
     }
-    if Runtime.config.listAll {
-        writeString("\nShowing all matching windows, including offscreen/non-capturable entries. Human default hides those.\n")
+    if config.listAll {
+        session.writeString("\nShowing all matching windows, including offscreen/non-capturable entries. Human default hides those.\n")
     }
-    writeString("\nTips: capture-helper record --window-id <ID> --duration 5 -o evidence.mp4 --open\n")
-    writeString("      capture-helper list --all --human to debug offscreen/system windows.\n")
-    writeString("      capture-helper --help for all commands and selectors.\n")
+    session.writeString("\nTips: capture-helper record --window-id <ID> --duration 5 -o evidence.mp4 --open\n")
+    session.writeString("      capture-helper list --all --human to debug offscreen/system windows.\n")
+    session.writeString("      capture-helper --help for all commands and selectors.\n")
 }
 
 func pad(_ value: String, _ width: Int) -> String {

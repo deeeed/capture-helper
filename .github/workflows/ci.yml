@@ -11,7 +11,7 @@ on:
 jobs:
   test:
     name: Build and test
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Show tool versions
@@ -44,7 +44,7 @@ jobs:
 
   npm-install-smoke:
     name: npm pack install without Swift
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Build release artifact for pack

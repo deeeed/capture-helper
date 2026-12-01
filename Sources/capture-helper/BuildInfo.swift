@@ -4,7 +4,7 @@ enum BuildInfo {
     static let name = "@siteed/capture-helper"
     static let binaryName = "capture-helper"
     static let version = "0.3.5"
-    static let capabilities = ["record_session_snapshot", "record_session_timing_v1"]
+    static let capabilities = ["record_session_snapshot", "record_session_timing_v1", "parallel_sessions_v1"]
 
     static var architecture: String {
         #if arch(arm64)
@@ -34,10 +34,18 @@ enum BuildInfo {
     }
 }
 
-func printVersion(json: Bool) {
+func printVersion(json: Bool, session: SessionIO? = nil) {
     if json {
-        emitJSONObject(BuildInfo.object())
+        if let session {
+            session.emitJSONObject(BuildInfo.object())
+        } else {
+            emitJSONObject(BuildInfo.object())
+        }
     } else {
-        writeString("\(BuildInfo.binaryName) \(BuildInfo.version)\n")
+        if let session {
+            session.writeString("\(BuildInfo.binaryName) \(BuildInfo.version)\n")
+        } else {
+            writeString("\(BuildInfo.binaryName) \(BuildInfo.version)\n")
+        }
     }
 }
