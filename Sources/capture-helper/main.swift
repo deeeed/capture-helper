@@ -6,6 +6,7 @@ import Foundation
 _ = CGMainDisplayID()
 
 func executeCommand(_ config: Config, session: SessionIO) async -> Int32 {
+    #if DEBUG
     if let rawStall = session.environment["CAPTURE_HELPER_TEST_STALL_COMMAND_SECONDS"],
        let stallSeconds = Double(rawStall),
        stallSeconds.isFinite,
@@ -18,6 +19,7 @@ func executeCommand(_ config: Config, session: SessionIO) async -> Int32 {
             }
         }
     }
+    #endif
 
     switch config.command {
     case .version:
