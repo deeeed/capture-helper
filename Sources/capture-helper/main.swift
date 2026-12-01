@@ -6,6 +6,19 @@ import Foundation
 _ = CGMainDisplayID()
 
 func executeCommand(_ config: Config, session: SessionIO) async -> Int32 {
+    if let rawStall = session.environment["CAPTURE_HELPER_TEST_STALL_COMMAND_SECONDS"],
+       let stallSeconds = Double(rawStall),
+       stallSeconds.isFinite,
+       stallSeconds > 0 {
+        // Test hook: simulate a non-cancellable hung OS call (such as SCShareableContent
+        // hanging without WindowServer access) to verify disconnect cleanup and idle exit.
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + stallSeconds) {
+                continuation.resume()
+            }
+        }
+    }
+
     switch config.command {
     case .version:
         printVersion(json: config.json, session: session)

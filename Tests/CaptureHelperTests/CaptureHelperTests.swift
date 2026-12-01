@@ -30,7 +30,8 @@ final class CaptureHelperTests: XCTestCase {
             arguments: ["capture-helper", "doctor", "--json"],
             environment: [
                 "PATH": helper.deletingLastPathComponent().path + ":" + (ProcessInfo.processInfo.environment["PATH"] ?? ""),
-                "CAPTURE_HELPER_IDLE_TIMEOUT": "0.5"
+                "CAPTURE_HELPER_IDLE_TIMEOUT": "0.5",
+                "CAPTURE_HELPER_ALLOW_HEADLESS_BROKER": "1"
             ]
         )
 
@@ -832,6 +833,100 @@ final class CaptureHelperTests: XCTestCase {
         XCTAssertEqual(process.terminationStatus, 0)
     }
 
+    func testHeadlessClientRefusesToSpawnBrokerAndReportsWindowServerUnavailable() throws {
+        let dir = try makeTempDirectory()
+        var (env, socketPath) = makeBrokerEnvironment(dir, idleTimeout: 0.4)
+        env.removeValue(forKey: "CAPTURE_HELPER_ALLOW_HEADLESS_BROKER")
+        env["CAPTURE_HELPER_TEST_NO_WINDOW_SERVER"] = "1"
+
+        // list must fail fast without spawning a poisoned broker socket.
+        let list = try runCommand(executableURL: helperURL(), arguments: ["list", "--json"], environment: env)
+        XCTAssertEqual(list.status, 1, list.stderr)
+        let listErr = try parseFirstJSONLine(list.stderr)
+        XCTAssertEqual(listErr["code"] as? String, "window_server_unavailable")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: socketPath))
+
+        // doctor must preserve its structured report with window_server_unavailable and not spawn a broker.
+        let doctor = try runCommand(executableURL: helperURL(), arguments: ["doctor", "--json"], environment: env)
+        XCTAssertEqual(doctor.status, 1, doctor.stdout)
+        let report = try parseJSONObject(doctor.stdout)
+        XCTAssertEqual(report["ok"] as? Bool, false)
+        let checks = try XCTUnwrap(report["checks"] as? [[String: Any]])
+        let enumeration = try XCTUnwrap(checks.first { ($0["id"] as? String) == "window_enumeration" })
+        XCTAssertEqual(enumeration["ok"] as? Bool, false)
+        XCTAssertEqual(enumeration["code"] as? String, "window_server_unavailable")
+        let summary = try XCTUnwrap(report["summary"] as? [String: Any])
+        XCTAssertTrue((summary["requiredFailureCodes"] as? [String])?.contains("window_server_unavailable") == true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: socketPath))
+
+        // Explicit daemon must also refuse to start without a WindowServer session.
+        let daemon = try runCommand(
+            executableURL: helperURL(),
+            arguments: ["daemon", "--socket", socketPath, "--idle-timeout", "1"],
+            environment: env
+        )
+        XCTAssertEqual(daemon.status, 1, daemon.stderr)
+        let daemonErr = try parseFirstJSONLine(daemon.stderr)
+        XCTAssertEqual(daemonErr["code"] as? String, "window_server_unavailable")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: socketPath))
+    }
+
+    func testHeadlessClientConnectsToAlreadyRunningBroker() throws {
+        let dir = try makeTempDirectory()
+        let (daemonEnv, socketPath) = makeBrokerEnvironment(dir, idleTimeout: 0)
+        let daemon = try startDaemon(socketPath: socketPath, environment: daemonEnv, idleTimeout: 0)
+        try waitUntil(timeout: 3) { FileManager.default.fileExists(atPath: socketPath) }
+
+        // Client simulates a headless/SSH session (no WindowServer, no headless-broker opt-in)
+        // connecting to an already-running Aqua GUI broker.
+        var clientEnv = daemonEnv
+        clientEnv.removeValue(forKey: "CAPTURE_HELPER_ALLOW_HEADLESS_BROKER")
+        clientEnv["CAPTURE_HELPER_TEST_NO_WINDOW_SERVER"] = "1"
+        clientEnv["CAPTURE_HELPER_TEST_INTERRUPT_AFTER_FRAMES"] = "5"
+
+        let output = dir.appendingPathComponent("from-ssh.mp4").path
+        let result = try runCommand(
+            executableURL: helperURL(),
+            arguments: ["record", "--window-id", "1", "--output", output],
+            environment: clientEnv
+        )
+        XCTAssertEqual(result.status, 3, result.stderr)
+        XCTAssertFalse(result.stderr.contains("window_server_unavailable"), result.stderr)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: output))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: output + ".timing.json"))
+
+        XCTAssertEqual(kill(daemon.processIdentifier, SIGTERM), 0)
+        try waitUntil(timeout: 5) { !daemon.isRunning }
+        XCTAssertEqual(daemon.terminationStatus, 0)
+    }
+
+    func testBrokerCleansUpAndIdleExitsWhenClientDisconnectsDuringStalledCommand() throws {
+        let dir = try makeTempDirectory()
+        var (env, socketPath) = makeBrokerEnvironment(dir, idleTimeout: 0.3)
+        env["CAPTURE_HELPER_TEST_DISCONNECT_CLEANUP_SECONDS"] = "0.2"
+        env["CAPTURE_HELPER_TEST_STALL_COMMAND_SECONDS"] = "30"
+
+        let log = dir.appendingPathComponent("stalled.jsonl")
+        let client = try startBackgroundHelper(
+            arguments: ["list", "--json"],
+            environment: env,
+            stdin: nil,
+            stderrLog: log
+        )
+
+        // Wait for broker socket to appear and let client send request into the stalled command.
+        try waitUntil(timeout: 3) { FileManager.default.fileExists(atPath: socketPath) }
+        Thread.sleep(forTimeInterval: 0.15)
+
+        // Abruptly disconnect client mid-stall.
+        XCTAssertEqual(kill(client.processIdentifier, SIGKILL), 0)
+        try waitUntil(timeout: 3) { !client.isRunning }
+
+        // Fallback cleanup (0.2s) + idle timeout (0.3s) must reclaim the connection,
+        // unlink the socket, and release access.lock well before the 30s stall ends.
+        try waitForBrokerIdleExit(dir: dir, socketPath: socketPath)
+    }
+
     private func readFirstChunk(from handle: FileHandle, timeout: TimeInterval) -> Data? {
         let fd = handle.fileDescriptor
         let deadline = Date().addingTimeInterval(timeout)
@@ -864,6 +959,7 @@ final class CaptureHelperTests: XCTestCase {
         var environment = ProcessInfo.processInfo.environment
         environment["CAPTURE_HELPER_TEST_ACCESS_PATH"] = dir.appendingPathComponent("access.lock").path
         environment["CAPTURE_HELPER_IDLE_TIMEOUT"] = "0.4"
+        environment["CAPTURE_HELPER_ALLOW_HEADLESS_BROKER"] = "1"
         return environment
     }
 
@@ -880,7 +976,9 @@ final class CaptureHelperTests: XCTestCase {
         environment["CAPTURE_HELPER_TEST_ACCESS_PATH"] = dir.appendingPathComponent("access.lock").path
         environment["CAPTURE_HELPER_TEST_SOCKET_PATH"] = socketPath
         environment["CAPTURE_HELPER_IDLE_TIMEOUT"] = String(idleTimeout)
+        environment["CAPTURE_HELPER_ALLOW_HEADLESS_BROKER"] = "1"
         environment.removeValue(forKey: "CAPTURE_HELPER_NO_BROKER")
+        environment.removeValue(forKey: "CAPTURE_HELPER_TEST_NO_WINDOW_SERVER")
         addTeardownBlock {
             try? FileManager.default.removeItem(atPath: socketPath)
         }
@@ -989,6 +1087,9 @@ final class CaptureHelperTests: XCTestCase {
         var environment = ProcessInfo.processInfo.environment
         if environment["CAPTURE_HELPER_IDLE_TIMEOUT"] == nil {
             environment["CAPTURE_HELPER_IDLE_TIMEOUT"] = "0.5"
+        }
+        if environment["CAPTURE_HELPER_ALLOW_HEADLESS_BROKER"] == nil {
+            environment["CAPTURE_HELPER_ALLOW_HEADLESS_BROKER"] = "1"
         }
         if let simulatedInterruptAfterFrames {
             environment["CAPTURE_HELPER_TEST_INTERRUPT_AFTER_FRAMES"] = String(simulatedInterruptAfterFrames)

@@ -305,6 +305,57 @@ final class BrokerUnitTests: XCTestCase {
         wait(for: [cancelled], timeout: 2.0)
         XCTAssertTrue(session.isCancelled)
     }
+
+    func testWithAsyncTimeoutThrowsPromptlyWhenOperationStalls() async {
+        let started = Date()
+        do {
+            let _: Int = try await withAsyncTimeout(
+                seconds: 0.1,
+                timeoutError: { CaptureError.windowServerUnavailable("simulated SCK timeout") },
+                operation: {
+                    await withCheckedContinuation { (_: CheckedContinuation<Int, Never>) in
+                        // Intentionally never resumed, matching a hung SCShareableContent completion handler.
+                    }
+                }
+            )
+            XCTFail("expected timeout error")
+        } catch let error as CaptureError {
+            XCTAssertEqual(error.code, DoctorCode.windowServerUnavailable)
+            XCTAssertTrue(error.description.contains("simulated SCK timeout"))
+        } catch {
+            XCTFail("unexpected error type: \(error)")
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 1.5)
+    }
+
+    func testWithAsyncTimeoutReturnsValueWhenOperationCompletesInTime() async throws {
+        let value = try await withAsyncTimeout(
+            seconds: 1.0,
+            timeoutError: { CaptureError.windowServerUnavailable("should not time out") },
+            operation: { 42 }
+        )
+        XCTAssertEqual(value, 42)
+    }
+
+    func testWindowServerUnavailableClassifiesToDoctorCode() {
+        let error = CaptureError.windowServerUnavailable("WindowServer unavailable")
+        XCTAssertEqual(error.code, DoctorCode.windowServerUnavailable)
+        XCTAssertEqual(errorCode(for: error), "window_server_unavailable")
+        let classification = classifyWindowEnumerationError(error)
+        XCTAssertEqual(classification.code, DoctorCode.windowServerUnavailable)
+        XCTAssertEqual(classification.message, "WindowServer unavailable")
+    }
+
+    func testCanHostBrokerSessionHonorsHeadlessGuardAndOverride() {
+        let headlessEnv = ["CAPTURE_HELPER_TEST_NO_WINDOW_SERVER": "1"]
+        XCTAssertFalse(hasWindowServerSession(environment: headlessEnv))
+        XCTAssertFalse(canHostBrokerSession(environment: headlessEnv))
+
+        var allowedEnv = headlessEnv
+        allowedEnv["CAPTURE_HELPER_ALLOW_HEADLESS_BROKER"] = "1"
+        XCTAssertFalse(hasWindowServerSession(environment: allowedEnv))
+        XCTAssertTrue(canHostBrokerSession(environment: allowedEnv))
+    }
 }
 
 private final class LockedData: @unchecked Sendable {

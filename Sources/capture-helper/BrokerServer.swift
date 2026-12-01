@@ -69,20 +69,22 @@ private final class BrokerClientConnection: @unchecked Sendable {
 
     func sendExitAndClose(exitCode: Int32) {
         writeQueue.sync { [self] in
-            let targetFD = fdLock.withLock { closed ? -1 : fd }
+            let targetFD = fdLock.withLock { (writerFinished || closed) ? -1 : fd }
             if targetFD >= 0 {
                 let payload = BrokerWire.encodeInt32Payload(exitCode)
                 _ = BrokerWire.writeFrame(fd: targetFD, type: .exit, payload: payload)
             }
             fdLock.lock()
-            closed = true
-            writerFinished = true
-            onDisconnect = nil
-            let shutdownFD = fd
-            if shutdownFD >= 0 {
-                _ = Darwin.shutdown(shutdownFD, SHUT_RDWR)
+            if !writerFinished {
+                closed = true
+                writerFinished = true
+                onDisconnect = nil
+                let shutdownFD = fd
+                if shutdownFD >= 0 {
+                    _ = Darwin.shutdown(shutdownFD, SHUT_RDWR)
+                }
+                closeFDIfReadyLocked()
             }
-            closeFDIfReadyLocked()
             fdLock.unlock()
         }
     }
@@ -90,14 +92,16 @@ private final class BrokerClientConnection: @unchecked Sendable {
     func markWriterFinishedWithoutExit() {
         writeQueue.sync { [self] in
             fdLock.lock()
-            closed = true
-            writerFinished = true
-            onDisconnect = nil
-            let shutdownFD = fd
-            if shutdownFD >= 0 {
-                _ = Darwin.shutdown(shutdownFD, SHUT_RDWR)
+            if !writerFinished {
+                closed = true
+                writerFinished = true
+                onDisconnect = nil
+                let shutdownFD = fd
+                if shutdownFD >= 0 {
+                    _ = Darwin.shutdown(shutdownFD, SHUT_RDWR)
+                }
+                closeFDIfReadyLocked()
             }
-            closeFDIfReadyLocked()
             fdLock.unlock()
         }
     }
@@ -163,6 +167,14 @@ final class BrokerServer: @unchecked Sendable {
         signal(SIGPIPE, SIG_IGN)
         if detached {
             _ = Darwin.setsid()
+        }
+
+        // Refuse to bind/host a broker without an active WindowServer / Aqua GUI session
+        // (unless explicitly opted in for headless CI transport tests).
+        guard canHostBrokerSession() else {
+            throw CaptureError.windowServerUnavailable(
+                "WindowServer / GUI session is unavailable; refusing to start capture-helper broker without an active macOS GUI session"
+            )
         }
 
         // Validate socket path length before acquiring the lock.
@@ -401,11 +413,19 @@ final class BrokerServer: @unchecked Sendable {
         }
 
         let sessionCompleted = LockedFlag()
+        let fallbackLock = NSLock()
+        var fallbackWorkItem: DispatchWorkItem?
         handedOffToTask = true
 
         let sessionTask = Task { [self] in
             let exitCode = await executeCommand(request.config, session: session)
             sessionCompleted.set()
+            let pendingFallback = fallbackLock.withLock { () -> DispatchWorkItem? in
+                let item = fallbackWorkItem
+                fallbackWorkItem = nil
+                return item
+            }
+            pendingFallback?.cancel()
             session.finishStdin()
             connection.sendExitAndClose(exitCode: exitCode)
             self.finishConnection(id: id)
@@ -435,16 +455,50 @@ final class BrokerServer: @unchecked Sendable {
                 if !sessionCompleted.isSet {
                     session.finishStdin()
                     session.cancel()
+                    let fallbackDelay = disconnectCleanupFallbackSeconds(for: request.config.command)
+                    let work = DispatchWorkItem { [self] in
+                        guard !sessionCompleted.isSet else { return }
+                        session.finishStdin()
+                        session.cancel()
+                        connection.markWriterFinishedWithoutExit()
+                        self.finishConnection(id: id)
+                    }
+                    let shouldSchedule: Bool = fallbackLock.withLock {
+                        if sessionCompleted.isSet { return false }
+                        fallbackWorkItem = work
+                        return true
+                    }
+                    if shouldSchedule {
+                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + fallbackDelay, execute: work)
+                    }
                 }
                 return
             }
         }
     }
 
+    private func disconnectCleanupFallbackSeconds(for command: CommandMode) -> Double {
+        if let raw = ProcessInfo.processInfo.environment["CAPTURE_HELPER_TEST_DISCONNECT_CLEANUP_SECONDS"],
+           let value = Double(raw),
+           value.isFinite,
+           value > 0 {
+            return value
+        }
+        switch command {
+        case .record, .capture:
+            return 10.0
+        default:
+            return 2.0
+        }
+    }
+
     private func finishConnection(id: UInt64) {
         let signalWaiter: DispatchSemaphore? = stateLock.withLock {
-            activeSessions.removeValue(forKey: id)
-            activeConnectionIDs.remove(id)
+            let removedSession = activeSessions.removeValue(forKey: id)
+            let removedConnection = activeConnectionIDs.remove(id)
+            guard removedSession != nil || removedConnection != nil else {
+                return nil
+            }
             if activeConnectionIDs.isEmpty {
                 if isShuttingDown {
                     let sem = shutdownSemaphore

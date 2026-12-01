@@ -224,6 +224,11 @@ private func connectOrSpawnBroker(
     }
 
     if lockState == .free {
+        guard canHostBrokerSession(environment: environment) else {
+            return .failed(CaptureError.windowServerUnavailable(
+                "WindowServer / GUI session is unavailable; refusing to spawn a headless capture-helper broker"
+            ))
+        }
         do {
             try spawnDetachedBroker(
                 executablePath: currentExecutablePath(),
@@ -280,6 +285,11 @@ private func connectOrSpawnBroker(
             }
         case .free:
             // Previous broker might have finished an idle shutdown right as we connected; spawn once more.
+            guard canHostBrokerSession(environment: environment) else {
+                return .failed(CaptureError.windowServerUnavailable(
+                    "WindowServer / GUI session is unavailable; refusing to spawn a headless capture-helper broker"
+                ))
+            }
             if !spawnedAgain && remaining > 0.3 {
                 spawnedAgain = true
                 try? spawnDetachedBroker(
