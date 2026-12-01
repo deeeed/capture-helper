@@ -76,9 +76,9 @@ func rankedPidCandidates(_ windows: [SCWindow], pid: pid_t) -> [SCWindow] {
     }
 }
 
-func printResolvedTarget(_ config: Config) async throws {
+func printResolvedTarget(_ config: Config, session: SessionIO) async throws {
     let resolved = try await resolveTarget(config)
-    emitJSONObject([
+    session.emitJSONObject([
         "type": "resolve",
         "selector": resolved.selector,
         "selected": resolved.selectedObject,

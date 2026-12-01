@@ -35,22 +35,35 @@ struct PermissionsResult {
 }
 
 func runPermissionsCommand(_ config: Config) -> Never {
-    let result = runPermissionsWorkflow(
-        request: config.requestPermissions,
-        openSettings: config.openPermissions
-    )
-    if config.json {
-        emitJSONObject(result.object())
-    } else {
-        writeString(result.grantedAfter ? "Screen Recording permission: granted\n" : "Screen Recording permission: not granted\n")
-        for line in result.remediation {
-            writeString("- \(line)\n")
-        }
-    }
-    exit(result.grantedAfter ? 0 : 1)
+    let session = SessionIO.direct(config: config)
+    let code = runPermissions(config, session: session)
+    exit(code)
 }
 
-func runPermissionsWorkflow(request: Bool, openSettings: Bool) -> PermissionsResult {
+func runPermissions(_ config: Config, session: SessionIO) -> Int32 {
+    let result = runPermissionsWorkflow(
+        request: config.requestPermissions,
+        openSettings: config.openPermissions,
+        environment: session.environment,
+        session: session
+    )
+    if config.json {
+        session.emitJSONObject(result.object())
+    } else {
+        session.writeString(result.grantedAfter ? "Screen Recording permission: granted\n" : "Screen Recording permission: not granted\n")
+        for line in result.remediation {
+            session.writeString("- \(line)\n")
+        }
+    }
+    return result.grantedAfter ? 0 : 1
+}
+
+func runPermissionsWorkflow(
+    request: Bool,
+    openSettings: Bool,
+    environment: [String: String] = ProcessInfo.processInfo.environment,
+    session: SessionIO? = nil
+) -> PermissionsResult {
     let grantedBefore = CGPreflightScreenCaptureAccess()
     var requestGranted: Bool?
     var settingsOpened: Bool?
@@ -60,7 +73,7 @@ func runPermissionsWorkflow(request: Bool, openSettings: Bool) -> PermissionsRes
     }
 
     if openSettings {
-        settingsOpened = openScreenRecordingSettings()
+        settingsOpened = openScreenRecordingSettings(session: session)
     }
 
     return PermissionsResult(
@@ -70,12 +83,12 @@ func runPermissionsWorkflow(request: Bool, openSettings: Bool) -> PermissionsRes
         settingsOpenAttempted: openSettings,
         settingsOpened: settingsOpened,
         grantedAfter: CGPreflightScreenCaptureAccess(),
-        launcher: launcherPermissionHint(),
+        launcher: launcherPermissionHint(environment: environment),
         remediation: screenRecordingRemediation()
     )
 }
 
-func openScreenRecordingSettings() -> Bool {
+func openScreenRecordingSettings(session: SessionIO? = nil) -> Bool {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
     process.arguments = [screenRecordingSettingsURL]
@@ -84,16 +97,24 @@ func openScreenRecordingSettings() -> Bool {
         process.waitUntilExit()
         return process.terminationStatus == 0
     } catch {
-        logErrorMessage(
-            code: "open_permissions_failed",
-            message: "failed to open Screen Recording settings: \(error)"
-        )
+        if let session {
+            session.logErrorMessage(
+                code: "open_permissions_failed",
+                message: "failed to open Screen Recording settings: \(error)"
+            )
+        } else {
+            logErrorMessage(
+                code: "open_permissions_failed",
+                message: "failed to open Screen Recording settings: \(error)"
+            )
+        }
         return false
     }
 }
 
-func launcherPermissionHint() -> [String: Any] {
-    let environment = ProcessInfo.processInfo.environment
+func launcherPermissionHint(
+    environment: [String: String] = ProcessInfo.processInfo.environment
+) -> [String: Any] {
     if environment["SSH_CONNECTION"] != nil || environment["SSH_CLIENT"] != nil || environment["SSH_TTY"] != nil {
         return [
             "kind": "ssh",

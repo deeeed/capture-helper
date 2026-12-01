@@ -1,6 +1,6 @@
 import Foundation
 
-enum CommandMode: Equatable {
+enum CommandMode: String, Codable, Equatable {
     case capture
     case list
     case doctor
@@ -9,9 +9,10 @@ enum CommandMode: Equatable {
     case snapshot
     case permissions
     case version
+    case daemon
 }
 
-struct Config {
+struct Config: Codable {
     var command: CommandMode = .capture
     var initialNames: [String] = []
     var initialAppName: String? = nil
@@ -31,14 +32,13 @@ struct Config {
     var listOnScreenOnly = false
     var listCapturableOnly = false
     var listAll = false
+    var socketPath: String? = nil
+    var idleTimeoutSeconds: Double? = nil
+    var daemonDetached = false
 }
 
 private let defaultRecordMaxFps: Int32 = 30
 private let defaultRecordMaxSize = 1440
-
-enum Runtime {
-    static var config = Config()
-}
 
 func parseArgs(_ args: [String] = CommandLine.arguments) -> Config {
     var cfg = Config()
@@ -79,6 +79,8 @@ func parseArgs(_ args: [String] = CommandLine.arguments) -> Config {
             i += 1
         case "version":
             cfg.command = .version; sawCommand = true; i += 1
+        case "daemon":
+            cfg.command = .daemon; sawCommand = true; i += 1
         case "help":
             exitUsage()
         default:
@@ -118,6 +120,14 @@ func parseArgs(_ args: [String] = CommandLine.arguments) -> Config {
         case "--ffmpeg":
             i += 1; guard i < args.count else { exitUsage() }
             cfg.ffmpegPath = args[i]
+        case "--socket":
+            i += 1; guard i < args.count else { exitUsage() }
+            cfg.socketPath = args[i]
+        case "--idle-timeout":
+            i += 1; guard i < args.count, let value = Double(args[i]), value >= 0 else { exitUsage() }
+            cfg.idleTimeoutSeconds = value
+        case "--detached":
+            cfg.daemonDetached = true
         case "--open":
             cfg.openOutput = true
         case "--on-screen":
@@ -194,6 +204,7 @@ func exitUsage() -> Never {
       capture-helper -l
       capture-helper doctor [--json] [--request-permission] [--open-permissions]   (human output by default)
       capture-helper permissions [--status-only | --open-permissions] [--request-permission]
+      capture-helper daemon [--socket PATH] [--idle-timeout SECONDS]
       capture-helper version
 
     Legacy usage remains supported:
@@ -256,7 +267,7 @@ func supportsHumanOutput(_ command: CommandMode) -> Bool {
     switch command {
     case .list, .doctor, .permissions, .version:
         return true
-    case .capture, .record, .resolve, .snapshot:
+    case .capture, .record, .resolve, .snapshot, .daemon:
         return false
     }
 }

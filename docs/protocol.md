@@ -16,8 +16,8 @@ Example shape:
 {
   "type": "version",
   "name": "@siteed/capture-helper",
-  "version": "0.2.0",
-  "capabilities": ["record_session_snapshot"]
+  "version": "0.3.5",
+  "capabilities": ["record_session_snapshot", "record_session_timing_v1", "parallel_sessions_v1"]
 }
 ```
 
@@ -200,19 +200,51 @@ normalization when publishing an artifact package. A failed recording never
 publishes a new completion event; any previous sidecar at the output path is
 removed when recording starts. A held last frame is not a new observation.
 
-### Stream interruption
+### Parallel sessions and single-owner broker (`parallel_sessions_v1`)
 
-On macOS, ScreenCaptureKit commands are exclusive across capture-helper processes
-for the same login user on the host, including different installs and launchers.
-`record` and `capture` hold access until they exit. Competing `doctor`, `list`,
-`resolve`, `snapshot`, `record` or `capture` calls fail immediately with
-`capture_busy` without contacting ScreenCaptureKit. Doctor preserves its report
-shape and returns this code in the required window-enumeration check. Wait for
-the active command to finish before retrying. Version and permission status
-remain available. In-session recording snapshots use the active stream and
-remain available. A process exit or crash releases access; no manual lock
-deletion is needed. All callers must use a version with this guard; older
-capture-helper binaries do not participate.
+On macOS, `replayd` identifies unbundled ScreenCaptureKit clients by executable
+path, so a second OS process exiting can disrupt streams owned by an earlier
+process. To allow concurrent capture without `replayd` interference, macOS
+`capture-helper` runs a single-owner local Unix domain socket broker (`daemon`)
+and transparently proxies all ScreenCaptureKit commands (`record`, `stream`,
+`capture`, `snapshot`, `list`, `resolve`, `doctor`) through it:
+
+- Multiple `record`, `stream`/`capture`, `snapshot`, `list`, `resolve`, and
+  `doctor` sessions run concurrently inside the single broker process without
+  `capture_busy`.
+- Each session has isolated `stdout` (binary-safe, e.g. framed H.264 or JSON),
+  `stderr` JSON events, `stdin` commands, `windowIndex` namespaces, relative-path
+  resolution against the client's working directory, and signal/disconnect
+  cancellation (`SIGINT`/`SIGTERM` or client disconnect stops only that session).
+- `version` and `permissions` remain direct (no broker required).
+- The broker acquires the host-wide exclusive access lock
+  (`/tmp/capture-helper-<uid>.lock`) once on startup, binds a `0600` Unix domain
+  socket (default `/tmp/capture-helper-<uid>.sock`), and verifies peer UID
+  (`getpeereid`) on every connection.
+- If no broker is listening when a client starts, the client auto-spawns a
+  detached broker with `--idle-timeout 10` (overridable via
+  `CAPTURE_HELPER_IDLE_TIMEOUT`). Racing clients converge on the single spawned
+  broker. Once active sessions drop to `0` and the idle timeout expires, the
+  broker cleanly unlinks its socket, releases the access lock, and exits.
+- If the host lock is already held by a legacy non-broker binary or a direct
+  `CAPTURE_HELPER_NO_BROKER=1` invocation, competing commands still fail
+  immediately with `capture_busy` (and `doctor` preserves its report shape with
+  `capture_busy` in `window_enumeration`) without contacting ScreenCaptureKit.
+
+Explicit daemon mode and environment overrides:
+
+```bash
+capture-helper daemon [--socket PATH] [--idle-timeout SECONDS]
+```
+
+- `--socket PATH` / `CAPTURE_HELPER_SOCKET`: override the Unix socket path
+  (default `/tmp/capture-helper-<uid>.sock`).
+- `--idle-timeout SECONDS`: exit after `SECONDS` with zero active sessions
+  (default `0` when explicitly invoked as `daemon`, `10` when auto-spawned).
+- `CAPTURE_HELPER_NO_BROKER=1`: bypass the broker and run directly in a single
+  exclusive process (useful for debugging or testing legacy lock behavior).
+
+### Stream interruption
 
 ScreenCaptureKit can stop a running stream on its own, for example when the
 captured app's connection drops (`SCStreamErrorDomain -3805`) or the window goes
@@ -273,6 +305,7 @@ For `stream --framed`:
 +pid <int>                Add largest suitable window owned by PID
 +id <int>                 Add exact window id
 -<index>                  Remove window at index
+q                         Stop all windows in this session and exit
 ```
 
 For `record --framed`:

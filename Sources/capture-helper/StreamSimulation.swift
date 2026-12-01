@@ -11,8 +11,10 @@ private let simulatedInterruptEnv = "CAPTURE_HELPER_TEST_INTERRUPT_AFTER_FRAMES"
 let simulatedFrameWidth = 320
 let simulatedFrameHeight = 240
 
-func simulatedInterruptFrameCount() -> Int? {
-    guard let raw = ProcessInfo.processInfo.environment[simulatedInterruptEnv],
+func simulatedInterruptFrameCount(
+    environment: [String: String] = ProcessInfo.processInfo.environment
+) -> Int? {
+    guard let raw = environment[simulatedInterruptEnv],
           let frames = Int(raw), frames >= 0 else { return nil }
     return frames
 }

@@ -41,14 +41,16 @@ struct DoctorCheck {
     }
 }
 
-func runDoctor(json: Bool) async {
-    let permissionsResult = Runtime.config.requestPermissions || Runtime.config.openPermissions
+func runDoctor(_ config: Config, session: SessionIO) async -> Int32 {
+    let permissionsResult = config.requestPermissions || config.openPermissions
         ? runPermissionsWorkflow(
-            request: Runtime.config.requestPermissions || Runtime.config.openPermissions,
-            openSettings: Runtime.config.openPermissions
+            request: config.requestPermissions || config.openPermissions,
+            openSettings: config.openPermissions,
+            environment: session.environment,
+            session: session
         )
         : nil
-    let checks = await doctorChecks()
+    let checks = await doctorChecks(config, session: session)
     let ok = checks.allSatisfy { $0.ok || !$0.required }
     var result: [String: Any] = [
         "type": "doctor",
@@ -61,34 +63,34 @@ func runDoctor(json: Bool) async {
         result["permissions"] = permissionsResult.object()
     }
 
-    if json {
-        emitJSONObject(result)
+    if config.json {
+        session.emitJSONObject(result)
     } else {
-        writeString(ok ? "capture-helper doctor: OK\n" : "capture-helper doctor: FAILED\n")
+        session.writeString(ok ? "capture-helper doctor: OK\n" : "capture-helper doctor: FAILED\n")
         for check in checks {
             let status = check.ok ? "OK" : (check.required ? "FAIL" : "WARN")
-            writeString("[\(status)] \(check.name) (\(check.code)) — \(check.message)\n")
+            session.writeString("[\(status)] \(check.name) (\(check.code)) — \(check.message)\n")
         }
         if checks.contains(where: { $0.code == DoctorCode.screenRecordingDenied }) {
-            let hint = launcherPermissionHint()
+            let hint = launcherPermissionHint(environment: session.environment)
             if let target = hint["approvalTarget"] as? String {
-                writeString("\nScreen Recording (screenshots + screen video) is granted to the launching app (\(target)), not to capture-helper itself — that is why the permission prompt names your terminal/IDE/SSH agent. It gates screen capture, not your microphone.\n")
+                session.writeString("\nScreen Recording (screenshots + screen video) is granted to the launching app (\(target)), not to capture-helper itself — that is why the permission prompt names your terminal/IDE/SSH agent. It gates screen capture, not your microphone.\n")
             }
-            writeString("To fix:\n")
+            session.writeString("To fix:\n")
             for line in screenRecordingRemediation() {
-                writeString("  - \(line)\n")
+                session.writeString("  - \(line)\n")
             }
         }
         if let permissionsResult {
             let status = permissionsResult.settingsOpened == true ? "opened" : "could not be opened"
-            writeString("\nScreen Recording settings \(status). If another app is failing, enable that app in System Settings, not this terminal, then restart it.\n")
+            session.writeString("\nScreen Recording settings \(status). If another app is failing, enable that app in System Settings, not this terminal, then restart it.\n")
         }
     }
 
-    if !ok { exit(1) }
+    return ok ? 0 : 1
 }
 
-func doctorChecks() async -> [DoctorCheck] {
+func doctorChecks(_ config: Config, session: SessionIO) async -> [DoctorCheck] {
     var checks: [DoctorCheck] = []
     let osVersion = ProcessInfo.processInfo.operatingSystemVersion
     let macOSOk = osVersion.majorVersion >= 13
@@ -103,7 +105,7 @@ func doctorChecks() async -> [DoctorCheck] {
         details: ["minimum": "13.0"]
     ))
 
-    let binaryPath = currentExecutablePath()
+    let binaryPath = session.executablePath
     let binaryOk = FileManager.default.isExecutableFile(atPath: binaryPath)
     checks.append(DoctorCheck(
         id: "native_binary",
@@ -116,7 +118,7 @@ func doctorChecks() async -> [DoctorCheck] {
         details: [:]
     ))
 
-    let ffmpeg = findExecutable(Runtime.config.ffmpegPath ?? "ffmpeg")
+    let ffmpeg = findExecutable(config.ffmpegPath ?? "ffmpeg", environment: session.environment, cwd: session.cwd)
     checks.append(DoctorCheck(
         id: "ffmpeg",
         name: "ffmpeg",
@@ -128,7 +130,7 @@ func doctorChecks() async -> [DoctorCheck] {
         details: [:]
     ))
 
-    let screencapture = findExecutable("/usr/sbin/screencapture")
+    let screencapture = findExecutable("/usr/sbin/screencapture", environment: session.environment, cwd: session.cwd)
     checks.append(DoctorCheck(
         id: "screencapture",
         name: "screencapture",
@@ -140,13 +142,15 @@ func doctorChecks() async -> [DoctorCheck] {
         details: [:]
     ))
 
-    checks.append(await windowEnumerationCheck())
+    checks.append(await windowEnumerationCheck(session: session))
     return checks
 }
 
-func windowEnumerationCheck() async -> DoctorCheck {
+func windowEnumerationCheck(session: SessionIO) async -> DoctorCheck {
     do {
-        try CaptureAccess.acquire()
+        if !session.isBrokerSession {
+            try CaptureAccess.acquire(environment: session.environment)
+        }
         let windows = try await allWindowObjects()
         let capturable = windows.filter { window in
             let width = window["width"] as? Int ?? 0
@@ -180,15 +184,19 @@ func windowEnumerationCheck() async -> DoctorCheck {
             required: true,
             message: classification.message,
             value: nil,
-            details: screenRecordingDetails(error: error, code: classification.code)
+            details: screenRecordingDetails(error: error, code: classification.code, environment: session.environment)
         )
     }
 }
 
-func screenRecordingDetails(error: Error, code: String) -> [String: Any] {
+func screenRecordingDetails(
+    error: Error,
+    code: String,
+    environment: [String: String] = ProcessInfo.processInfo.environment
+) -> [String: Any] {
     var details: [String: Any] = ["error": "\(error)"]
     if code == DoctorCode.screenRecordingDenied {
-        details["launcher"] = launcherPermissionHint()
+        details["launcher"] = launcherPermissionHint(environment: environment)
         details["remediation"] = screenRecordingRemediation()
     }
     return details
@@ -219,11 +227,23 @@ func doctorSummary(_ checks: [DoctorCheck]) -> [String: Any] {
     ]
 }
 
-func findExecutable(_ nameOrPath: String) -> String? {
+func findExecutable(
+    _ nameOrPath: String,
+    environment: [String: String] = ProcessInfo.processInfo.environment,
+    cwd: String? = nil
+) -> String? {
     if nameOrPath.contains("/") {
-        return FileManager.default.isExecutableFile(atPath: nameOrPath) ? nameOrPath : nil
+        let resolved: String
+        if nameOrPath.hasPrefix("/") {
+            resolved = nameOrPath
+        } else if let cwd {
+            resolved = URL(fileURLWithPath: nameOrPath, relativeTo: URL(fileURLWithPath: cwd, isDirectory: true)).standardizedFileURL.path
+        } else {
+            resolved = nameOrPath
+        }
+        return FileManager.default.isExecutableFile(atPath: resolved) ? resolved : nil
     }
-    let paths = (ProcessInfo.processInfo.environment["PATH"] ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin").split(separator: ":").map(String.init)
+    let paths = (environment["PATH"] ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin").split(separator: ":").map(String.init)
     for path in paths {
         let candidate = URL(fileURLWithPath: path).appendingPathComponent(nameOrPath).path
         if FileManager.default.isExecutableFile(atPath: candidate) {

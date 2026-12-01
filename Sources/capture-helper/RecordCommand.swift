@@ -5,7 +5,7 @@ import CoreMedia
 import Foundation
 import ScreenCaptureKit
 
-func runRecord(_ config: Config) async throws {
+func runRecord(_ config: Config, session: SessionIO) async throws -> Int32 {
     guard let outputPath = config.outputPath else {
         throw CaptureError.targetRequired("record requires --output PATH")
     }
@@ -13,23 +13,23 @@ func runRecord(_ config: Config) async throws {
         throw CaptureError.targetRequired("record requires --window-id, --pid, or --window-name")
     }
 
-    let outputURL = URL(fileURLWithPath: outputPath)
+    let outputURL = session.resolveURL(for: outputPath)
     let outputDir = outputURL.deletingLastPathComponent().path
     let fm = FileManager.default
     if !fm.fileExists(atPath: outputDir) {
         try fm.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
     }
-    if fm.fileExists(atPath: outputPath) {
+    if fm.fileExists(atPath: outputURL.path) {
         try fm.removeItem(at: outputURL)
     }
-    let priorTiming = outputPath + ".timing.json"
+    let priorTiming = outputURL.path + ".timing.json"
     if fm.fileExists(atPath: priorTiming) { try fm.removeItem(atPath: priorTiming) }
 
     let source: RecordSource
     var start: [String: Any] = ["type": "record_start", "engine": "native", "output": outputPath]
     let outW: Int
     let outH: Int
-    if let simulatedFrames = simulatedInterruptFrameCount() {
+    if let simulatedFrames = simulatedInterruptFrameCount(environment: session.environment) {
         source = .simulated(frames: simulatedFrames)
         start["selector"] = "simulated"
         outW = simulatedFrameWidth
@@ -55,13 +55,14 @@ func runRecord(_ config: Config) async throws {
         start["windowId"] = Int(window.windowID)
     }
 
-    let delegate = NativeRecordDelegate(
+    let delegate = try NativeRecordDelegate(
         outputURL: outputURL,
         width: outW,
         height: outH,
-        maxFps: config.maxFps
+        maxFps: config.maxFps,
+        session: session
     )
-    let queue = DispatchQueue(label: "record-writer")
+    let queue = DispatchQueue(label: "record-writer-\(delegate.recordingId)")
     start["recording_id"] = delegate.recordingId
     start["width"] = outW
     start["height"] = outH
@@ -71,25 +72,33 @@ func runRecord(_ config: Config) async throws {
     case .window(let filter, let streamConfig):
         let stream = SCStream(filter: filter, configuration: streamConfig, delegate: delegate)
         try stream.addStreamOutput(delegate, type: .screen, sampleHandlerQueue: queue)
-        emitJSONLine(start, toStderr: true)
+        session.emitJSONLine(start, toStderr: true)
         try await stream.startCapture()
         stop = { try await stopStream(stream) }
     case .simulated(let frames):
-        emitJSONLine(start, toStderr: true)
+        session.emitJSONLine(start, toStderr: true)
         let timer: DispatchSourceTimer
-        if ProcessInfo.processInfo.environment["CAPTURE_HELPER_TEST_STALL_BEFORE_FIRST_FRAME"] == "1" {
+        if session.environment["CAPTURE_HELPER_TEST_STALL_BEFORE_FIRST_FRAME"] == "1" {
             timer = DispatchSource.makeTimerSource(queue: queue)
             timer.resume()
         } else {
-            timer = runSimulatedInterruptedStream(frames: frames, fps: config.maxFps, queue: queue,
-                                                 onFrame: delegate.appendFrame, onStop: delegate.streamDidStop)
+            timer = runSimulatedInterruptedStream(
+                frames: frames,
+                fps: config.maxFps,
+                queue: queue,
+                onFrame: delegate.appendFrame,
+                onStop: delegate.streamDidStop
+            )
         }
         stop = { timer.cancel() }
     }
     if config.durationSeconds == nil {
-        logEvent(("type", "record_waiting"), ("message", "Recording; press Ctrl-C to stop"))
+        session.logEvent(("type", "record_waiting"), ("message", "Recording; press Ctrl-C to stop"))
     }
-    let firstFrameTimedOut = await waitForRecordStop(duration: config.durationSeconds, delegate: delegate)
+
+    let waitResult = await waitForRecordStop(config: config, delegate: delegate, session: session)
+    defer { waitResult.stdinTask?.cancel() }
+
     // A stream ScreenCaptureKit already stopped needs no stop call; a stop that races such an error is moot.
     if delegate.streamFailure() == nil {
         do {
@@ -101,8 +110,11 @@ func runRecord(_ config: Config) async throws {
         }
     }
     // stopCapture ends delivery; drain queued writer callbacks before finalizing.
-    queue.sync {}
-    if firstFrameTimedOut {
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        queue.async { continuation.resume() }
+    }
+
+    if waitResult.firstFrameTimedOut {
         delegate.cancel()
         throw CaptureError.recordFailed("No first video frame arrived within 3 seconds. The selected window may be off-screen, minimized or hidden; check its display and Accessibility permission before retrying.")
     }
@@ -114,20 +126,29 @@ func runRecord(_ config: Config) async throws {
     try await delegate.finish()
     let timingPath = try await delegate.writeTiming()
 
-    let size = (try? fm.attributesOfItem(atPath: outputPath)[.size] as? NSNumber)?.intValue ?? 0
+    // Drain any remaining already-buffered control lines (e.g. a snapshot queued right after `stop`)
+    // before cancelling the stdin task and emitting the terminal event.
+    if config.durationSeconds == nil && config.framed {
+        waitResult.stdinTask?.cancel()
+        for line in session.drainBufferedStdinLines() {
+            handleRecordControlLine(line, delegate: delegate, session: session, stop: {})
+        }
+    }
+
+    let size = (try? fm.attributesOfItem(atPath: outputURL.path)[.size] as? NSNumber)?.intValue ?? 0
     guard size > 0 else {
         throw CaptureError.recordFailed("recording produced an empty file: \(outputPath)")
     }
 
     if let streamError {
-        logStreamInterrupted(
+        session.logStreamInterrupted(
             frames: delegate.writtenFrames,
             mediaTimeMs: delegate.lastMediaTimeMs,
             cause: streamError,
             context: ["output": outputPath, "recording_id": delegate.recordingId, "timing_path": timingPath, "bytes": size]
         )
     } else {
-        logEvent(
+        session.logEvent(
             ("type", "record_complete"),
             ("engine", "native"),
             ("output", outputPath),
@@ -139,11 +160,9 @@ func runRecord(_ config: Config) async throws {
     }
 
     if config.openOutput {
-        _ = openFile(path: outputPath)
+        _ = openFile(path: outputURL.path, session: session)
     }
-    if streamError != nil {
-        exit(streamInterruptedExitCode)
-    }
+    return streamError != nil ? streamInterruptedExitCode : 0
 }
 
 private enum RecordSource {
@@ -160,6 +179,7 @@ private final class NativeRecordDelegate: NSObject, SCStreamOutput, SCStreamDele
     private var snapshotRecords: [[String: Any]] = []
     private let outputURL: URL
     private let maxFps: Int32
+    private let session: SessionIO
     private let writer: AVAssetWriter
     private let input: AVAssetWriterInput
     private let adaptor: AVAssetWriterInputPixelBufferAdaptor
@@ -176,18 +196,23 @@ private final class NativeRecordDelegate: NSObject, SCStreamOutput, SCStreamDele
     private let latestFrameLock = NSLock()
     private var latestPixelBuffer: CVPixelBuffer?
 
-    var writtenFrames: Int { frameCount }
+    var writtenFrames: Int { latestFrameLock.withLock { frameCount } }
     var hasWrittenFrame: Bool { latestFrameLock.withLock { frameCount > 0 } }
-    var lastMediaTimeMs: Double { lastWrittenPts.isValid ? CMTimeGetSeconds(lastWrittenPts) * 1000 : 0 }
+    var lastMediaTimeMs: Double {
+        latestFrameLock.withLock {
+            lastWrittenPts.isValid ? CMTimeGetSeconds(lastWrittenPts) * 1000 : 0
+        }
+    }
 
-    init(outputURL: URL, width: Int, height: Int, maxFps: Int32) {
+    init(outputURL: URL, width: Int, height: Int, maxFps: Int32, session: SessionIO) throws {
         self.outputURL = outputURL
         self.maxFps = maxFps
+        self.session = session
 
         do {
             self.writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
         } catch {
-            fatalError("AVAssetWriter setup failed unexpectedly: \(error)")
+            throw CaptureError.recordFailed("AVAssetWriter setup failed: \(error.localizedDescription)")
         }
 
         let settings: [String: Any] = [
@@ -216,7 +241,7 @@ private final class NativeRecordDelegate: NSObject, SCStreamOutput, SCStreamDele
         super.init()
 
         guard writer.canAdd(input) else {
-            fatalError("AVAssetWriter cannot add video input")
+            throw CaptureError.recordFailed("AVAssetWriter cannot add video input")
         }
         writer.add(input)
     }
@@ -231,7 +256,7 @@ private final class NativeRecordDelegate: NSObject, SCStreamOutput, SCStreamDele
         snapshotsStopped = true
         let stop = stopHandler
         stopLock.unlock()
-        logErrorMessage(code: "stream_stopped", message: "record stream stopped: \(error)")
+        session.logErrorMessage(code: "stream_stopped", message: "record stream stopped: \(error)")
         stop?()
     }
 
@@ -293,7 +318,7 @@ private final class NativeRecordDelegate: NSObject, SCStreamOutput, SCStreamDele
 
         if !didStartWriting {
             guard writer.startWriting() else {
-                logErrorMessage(code: "record_failed", message: "AVAssetWriter failed to start: \(writer.error?.localizedDescription ?? "unknown error")")
+                session.logErrorMessage(code: "record_failed", message: "AVAssetWriter failed to start: \(writer.error?.localizedDescription ?? "unknown error")")
                 didFinish = true
                 return
             }
@@ -307,15 +332,18 @@ private final class NativeRecordDelegate: NSObject, SCStreamOutput, SCStreamDele
             if latestPixelBuffer != nil { latestWriterIndex = frameCount }
             frameCount += 1
             if frameCount == 1 {
-                logEvent(("type", "record_ready"), ("recording_id", recordingId),
-                         ("media_time_ms", CMTimeGetSeconds(pts) * 1000),
-                         ("source_time_ms", CMTimeGetSeconds(sourcePts) * 1000))
+                session.logEvent(
+                    ("type", "record_ready"),
+                    ("recording_id", recordingId),
+                    ("media_time_ms", CMTimeGetSeconds(pts) * 1000),
+                    ("source_time_ms", CMTimeGetSeconds(sourcePts) * 1000)
+                )
             }
             if frameCount == 1 || frameCount % 300 == 0 {
-                log("info", "record frames=\(frameCount)")
+                session.log("info", "record frames=\(frameCount)")
             }
         } else {
-            logErrorMessage(code: "record_failed", message: "failed to append video frame: \(writer.error?.localizedDescription ?? "unknown error")")
+            session.logErrorMessage(code: "record_failed", message: "failed to append video frame: \(writer.error?.localizedDescription ?? "unknown error")")
         }
     }
 
@@ -335,18 +363,18 @@ private final class NativeRecordDelegate: NSObject, SCStreamOutput, SCStreamDele
             throw CaptureError.snapshotFailed("recording session has not captured a frame yet")
         }
 
-        let outputURL = URL(fileURLWithPath: outputPath)
-        let outputDir = outputURL.deletingLastPathComponent().path
+        let snapshotURL = session.resolveURL(for: outputPath)
+        let outputDir = snapshotURL.deletingLastPathComponent().path
         let fm = FileManager.default
         if !fm.fileExists(atPath: outputDir) {
             try fm.createDirectory(atPath: outputDir, withIntermediateDirectories: true)
         }
-        if fm.fileExists(atPath: outputPath) {
-            try fm.removeItem(at: outputURL)
+        if fm.fileExists(atPath: snapshotURL.path) {
+            try fm.removeItem(at: snapshotURL)
         }
 
         let png = try pngDataFromBgraPixelBuffer(pixelBuffer)
-        try png.write(to: outputURL, options: .atomic)
+        try png.write(to: snapshotURL, options: .atomic)
         var event: [String: Any] = [
             "type": "snapshot", "engine": "native", "mode": "record_session",
             "output": outputPath, "bytes": png.count, "recording_id": recordingId,
@@ -416,7 +444,6 @@ private final class NativeRecordDelegate: NSObject, SCStreamOutput, SCStreamDele
     }
 }
 
-
 private func copyPixelBuffer(_ source: CVPixelBuffer) -> CVPixelBuffer? {
     let width = CVPixelBufferGetWidth(source)
     let height = CVPixelBufferGetHeight(source)
@@ -463,9 +490,6 @@ private func copyPixelBuffer(_ source: CVPixelBuffer) -> CVPixelBuffer? {
     }
     return copy
 }
-
-
-
 
 func pngDataFromBgraPixelBuffer(_ pixelBuffer: CVPixelBuffer) throws -> Data {
     CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
@@ -575,7 +599,7 @@ private func crc32(_ data: Data) -> UInt32 {
     return crc ^ 0xffff_ffff
 }
 
-func openFile(path: String) -> Bool {
+func openFile(path: String, session: SessionIO? = nil) -> Bool {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
     process.arguments = [path]
@@ -584,7 +608,11 @@ func openFile(path: String) -> Bool {
         process.waitUntilExit()
         return process.terminationStatus == 0
     } catch {
-        logErrorMessage(code: "open_output_failed", message: "failed to open output: \(error)")
+        if let session {
+            session.logErrorMessage(code: "open_output_failed", message: "failed to open output: \(error)")
+        } else {
+            logErrorMessage(code: "open_output_failed", message: "failed to open output: \(error)")
+        }
         return false
     }
 }
@@ -621,79 +649,97 @@ private func stopStream(_ stream: SCStream) async throws {
     }
 }
 
-private func waitForRecordStop(duration: Double?, delegate: NativeRecordDelegate) async -> Bool {
-    await withCheckedContinuation { continuation in
-        final class StopState {
-            var didResume = false
-            var sources: [DispatchSourceSignal] = []
-            var timer: DispatchSourceTimer?
-            var firstFrameTimer: DispatchSourceTimer?
-            let lock = NSLock()
-        }
+private struct RecordWaitResult {
+    let firstFrameTimedOut: Bool
+    let stdinTask: Task<Void, Never>?
+}
 
-        let state = StopState()
-        let finish = { (firstFrameTimedOut: Bool) in
+private func waitForRecordStop(
+    config: Config,
+    delegate: NativeRecordDelegate,
+    session: SessionIO
+) async -> RecordWaitResult {
+    final class StopState: @unchecked Sendable {
+        var didResume = false
+        var timer: DispatchSourceTimer?
+        var firstFrameTimer: DispatchSourceTimer?
+        var stdinTask: Task<Void, Never>?
+        let lock = NSLock()
+    }
+
+    let state = StopState()
+    let firstFrameTimedOut = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+        let finish: @Sendable (Bool) -> Void = { timedOut in
             state.lock.lock()
-            defer { state.lock.unlock() }
-            guard !state.didResume else { return }
-            state.didResume = true
-            delegate.stopSnapshots()
-            for source in state.sources {
-                source.cancel()
+            guard !state.didResume else {
+                state.lock.unlock()
+                return
             }
-            state.timer?.cancel()
-            state.firstFrameTimer?.cancel()
-            continuation.resume(returning: firstFrameTimedOut)
-        }
-        let resumeOnce = { finish(false) }
+            state.didResume = true
+            let timer = state.timer
+            let firstFrameTimer = state.firstFrameTimer
+            state.timer = nil
+            state.firstFrameTimer = nil
+            state.lock.unlock()
 
-        let firstFrameTimer = DispatchSource.makeTimerSource(queue: .main)
+            delegate.stopSnapshots()
+            timer?.cancel()
+            firstFrameTimer?.cancel()
+            continuation.resume(returning: timedOut)
+        }
+        let resumeOnce: @Sendable () -> Void = { finish(false) }
+
+        let timerQueue = DispatchQueue(label: "record-timers-\(delegate.recordingId)")
+        let firstFrameTimer = DispatchSource.makeTimerSource(queue: timerQueue)
         firstFrameTimer.schedule(deadline: .now() + 3)
         firstFrameTimer.setEventHandler {
             if !delegate.hasWrittenFrame { finish(true) }
         }
 
-        let timer: DispatchSourceTimer?
-        if let duration {
-            let durationTimer = DispatchSource.makeTimerSource(queue: .main)
-            durationTimer.schedule(deadline: .now() + duration)
-            durationTimer.setEventHandler(handler: resumeOnce)
-            timer = durationTimer
+        let durationTimer: DispatchSourceTimer?
+        if let duration = config.durationSeconds {
+            let timer = DispatchSource.makeTimerSource(queue: timerQueue)
+            timer.schedule(deadline: .now() + duration)
+            timer.setEventHandler(handler: resumeOnce)
+            durationTimer = timer
         } else {
-            timer = nil
+            durationTimer = nil
         }
 
-        signal(SIGINT, SIG_IGN)
-        signal(SIGTERM, SIG_IGN)
-        let sources = [SIGINT, SIGTERM].map { signalNumber in
-            let source = DispatchSource.makeSignalSource(signal: signalNumber, queue: .main)
-            source.setEventHandler(handler: resumeOnce)
-            return source
-        }
         state.lock.lock()
-        state.sources = sources
-        state.timer = timer
+        state.timer = durationTimer
         state.firstFrameTimer = firstFrameTimer
         state.lock.unlock()
-        for source in sources {
-            source.resume()
-        }
-        timer?.resume()
+
+        durationTimer?.resume()
         firstFrameTimer.resume()
         delegate.stopOnStreamError(resumeOnce)
+        session.onCancel(resumeOnce)
 
-        if duration == nil && Runtime.config.framed {
-            DispatchQueue.global(qos: .userInitiated).async {
-                while let line = readLine() {
-                    handleRecordControlLine(line, delegate: delegate, stop: resumeOnce)
+        if config.durationSeconds == nil && config.framed {
+            let task = Task {
+                while let line = await session.nextStdinLine() {
+                    if Task.isCancelled { break }
+                    handleRecordControlLine(line, delegate: delegate, session: session, stop: resumeOnce)
                 }
                 resumeOnce()
             }
+            state.lock.lock()
+            state.stdinTask = task
+            state.lock.unlock()
         }
     }
+
+    let stdinTask = state.lock.withLock { state.stdinTask }
+    return RecordWaitResult(firstFrameTimedOut: firstFrameTimedOut, stdinTask: stdinTask)
 }
 
-private func handleRecordControlLine(_ line: String, delegate: NativeRecordDelegate, stop: () -> Void) {
+private func handleRecordControlLine(
+    _ line: String,
+    delegate: NativeRecordDelegate,
+    session: SessionIO,
+    stop: () -> Void
+) {
     let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty { return }
     if trimmed == "stop" || trimmed == "quit" || trimmed == "exit" {
@@ -703,15 +749,15 @@ private func handleRecordControlLine(_ line: String, delegate: NativeRecordDeleg
     if trimmed.hasPrefix("snapshot ") {
         let outputPath = String(trimmed.dropFirst("snapshot ".count)).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !outputPath.isEmpty else {
-            logErrorMessage(code: "snapshot_failed", message: "record session snapshot requires an output path")
+            session.logErrorMessage(code: "snapshot_failed", message: "record session snapshot requires an output path")
             return
         }
         do {
-            emitJSONLine(try delegate.writeSnapshot(to: outputPath), toStderr: true)
+            session.emitJSONLine(try delegate.writeSnapshot(to: outputPath), toStderr: true)
         } catch {
-            logError(error, context: ["output": outputPath])
+            session.logError(error, context: ["output": outputPath])
         }
         return
     }
-    logErrorMessage(code: "unknown_command", message: "unknown record session command: \(trimmed)")
+    session.logErrorMessage(code: "unknown_command", message: "unknown record session command: \(trimmed)")
 }
