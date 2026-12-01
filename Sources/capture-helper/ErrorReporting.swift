@@ -10,6 +10,7 @@ extension CaptureError {
         case .dependencyMissing: return "dependency_missing"
         case .recordFailed: return "record_failed"
         case .snapshotFailed: return "snapshot_failed"
+        case .windowServerUnavailable: return DoctorCode.windowServerUnavailable
         }
     }
 }

@@ -10,6 +10,7 @@ enum CaptureError: Error, CustomStringConvertible {
     case dependencyMissing(String)
     case recordFailed(String)
     case snapshotFailed(String)
+    case windowServerUnavailable(String)
 
     var description: String {
         switch self {
@@ -20,15 +21,144 @@ enum CaptureError: Error, CustomStringConvertible {
         case .dependencyMissing(let message): return message
         case .recordFailed(let message): return message
         case .snapshotFailed(let message): return message
+        case .windowServerUnavailable(let message): return message
         }
     }
 }
 
-func loadWindows(onScreenOnly: Bool) async throws -> [SCWindow] {
-    let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: onScreenOnly)
-    return content.windows.filter { window in
-        window.frame.width > 0 && window.frame.height > 0
+let defaultWindowDiscoveryTimeoutSeconds: Double = 10.0
+
+private struct UncheckedSendableBox<Value>: @unchecked Sendable {
+    let value: Value
+    init(_ value: Value) { self.value = value }
+}
+
+/// Returns true when the current process is attached to an active macOS Aqua / WindowServer GUI session.
+func hasWindowServerSession(
+    environment: [String: String] = ProcessInfo.processInfo.environment
+) -> Bool {
+    if environment["CAPTURE_HELPER_TEST_NO_WINDOW_SERVER"] == "1" {
+        return false
     }
+    return CGSessionCopyCurrentDictionary() != nil
+}
+
+/// Returns true when this process is allowed to start/host a capture-helper broker daemon.
+/// Headless/SSH/non-Aqua processes refuse to spawn a host broker unless explicitly opted in
+/// via `CAPTURE_HELPER_ALLOW_HEADLESS_BROKER=1` (for CI transport tests).
+func canHostBrokerSession(
+    environment: [String: String] = ProcessInfo.processInfo.environment
+) -> Bool {
+    if hasWindowServerSession(environment: environment) {
+        return true
+    }
+    guard let raw = environment["CAPTURE_HELPER_ALLOW_HEADLESS_BROKER"]?.lowercased() else {
+        return false
+    }
+    return raw == "1" || raw == "true" || raw == "yes"
+}
+
+func windowDiscoveryTimeoutSeconds(
+    environment: [String: String] = ProcessInfo.processInfo.environment
+) -> Double {
+    if let raw = environment["CAPTURE_HELPER_DISCOVERY_TIMEOUT_SECONDS"],
+       let value = Double(raw),
+       value.isFinite,
+       value > 0 {
+        return value
+    }
+    return defaultWindowDiscoveryTimeoutSeconds
+}
+
+private final class AsyncTimeoutResumeState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resumed = false
+    private var timer: DispatchSourceTimer?
+
+    func setTimer(_ timer: DispatchSourceTimer) {
+        lock.lock()
+        if resumed {
+            lock.unlock()
+            timer.cancel()
+            return
+        }
+        self.timer = timer
+        lock.unlock()
+    }
+
+    func claimResume() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if resumed { return false }
+        resumed = true
+        timer?.cancel()
+        timer = nil
+        return true
+    }
+}
+
+func withAsyncTimeout<T: Sendable>(
+    seconds: Double,
+    timeoutError: @escaping @Sendable () -> Error,
+    operation: @escaping @Sendable () async throws -> T
+) async throws -> T {
+    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<T, Error>) in
+        let state = AsyncTimeoutResumeState()
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+        timer.schedule(deadline: .now() + seconds)
+        timer.setEventHandler {
+            if state.claimResume() {
+                continuation.resume(throwing: timeoutError())
+            }
+        }
+        state.setTimer(timer)
+        timer.resume()
+
+        Task.detached(priority: .userInitiated) {
+            do {
+                let value = try await operation()
+                if state.claimResume() {
+                    continuation.resume(returning: value)
+                }
+            } catch {
+                if state.claimResume() {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+}
+
+private func formatTimeoutSeconds(_ seconds: Double) -> String {
+    if seconds.rounded() == seconds {
+        return String(Int(seconds))
+    }
+    return String(format: "%.2g", seconds)
+}
+
+func loadWindows(onScreenOnly: Bool) async throws -> [SCWindow] {
+    guard hasWindowServerSession() else {
+        throw CaptureError.windowServerUnavailable(
+            "WindowServer / GUI session is unavailable; ScreenCaptureKit requires an active macOS GUI session"
+        )
+    }
+    let timeoutSeconds = windowDiscoveryTimeoutSeconds()
+    let box: UncheckedSendableBox<[SCWindow]> = try await withAsyncTimeout(
+        seconds: timeoutSeconds,
+        timeoutError: {
+            CaptureError.windowServerUnavailable(
+                "ScreenCaptureKit window enumeration timed out after \(formatTimeoutSeconds(timeoutSeconds))s (WindowServer or replayd may be unavailable or screen locked)"
+            )
+        },
+        operation: {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: onScreenOnly)
+            let filtered = content.windows.filter { window in
+                window.frame.width > 0 && window.frame.height > 0
+            }
+            return UncheckedSendableBox(filtered)
+        }
+    )
+    return box.value
 }
 
 func windowObject(_ window: SCWindow, onScreenIds: Set<CGWindowID>) -> [String: Any] {

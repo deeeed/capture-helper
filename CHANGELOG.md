@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-02
+
+### Fixed
+
+- Guarded `SCShareableContent` window discovery and broker startup on macOS WindowServer session availability (`CGSessionCopyCurrentDictionary()`), preventing non-Aqua/SSH/locked-screen callers from spawning a poisoned host broker or hanging indefinitely in `SCShareableContent.excludingDesktopWindows(...)`.
+- Added a bounded 10-second timeout around `SCShareableContent` window enumeration so stalled `WindowServer`/`replayd` calls fail fast with `window_server_unavailable`.
+- Made broker client disconnect teardown leak-proof so disconnected clients always release active connection slots, close socket descriptors, and allow idle broker shutdown even if a macOS framework call stalls.
+
 ## [0.4.0] - 2026-12-01
 
 ### Added
