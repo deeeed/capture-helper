@@ -356,6 +356,18 @@ final class BrokerUnitTests: XCTestCase {
         XCTAssertFalse(hasWindowServerSession(environment: allowedEnv))
         XCTAssertTrue(canHostBrokerSession(environment: allowedEnv))
     }
+
+    func testGracefulSignalGateDebouncesDuplicateAndEscalatesDeliberateSecondSignal() {
+        let gate = GracefulSignalGate(duplicateDebounceNanoseconds: 500_000_000)
+        let t0: UInt64 = 10_000_000_000
+
+        XCTAssertEqual(gate.receive(nowUptimeNanoseconds: t0), .graceful)
+        XCTAssertEqual(gate.receive(nowUptimeNanoseconds: t0), .ignoreDuplicate)
+        XCTAssertEqual(gate.receive(nowUptimeNanoseconds: t0 + 10_000_000), .ignoreDuplicate)
+        XCTAssertEqual(gate.receive(nowUptimeNanoseconds: t0 + 499_999_999), .ignoreDuplicate)
+        XCTAssertEqual(gate.receive(nowUptimeNanoseconds: t0 + 500_000_000), .forceExit)
+        XCTAssertEqual(gate.receive(nowUptimeNanoseconds: t0 + 1_000_000_000), .forceExit)
+    }
 }
 
 private final class LockedData: @unchecked Sendable {

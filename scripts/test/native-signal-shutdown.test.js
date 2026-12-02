@@ -1,8 +1,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { existsSync, mkdtempSync, readFileSync, rmSync, statSync } = require('node:fs');
+const { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } = require('node:fs');
 const { tmpdir } = require('node:os');
-const { join } = require('node:path');
+const { join, resolve } = require('node:path');
 const { spawn } = require('node:child_process');
 
 const ROOT = join(__dirname, '..', '..');
@@ -10,17 +10,36 @@ const WRAPPER = join(ROOT, 'bin', 'capture-helper.js');
 
 function resolveReleaseBinary() {
   if (process.env.CAPTURE_HELPER_TEST_NATIVE_BIN) {
-    return process.env.CAPTURE_HELPER_TEST_NATIVE_BIN;
+    return resolve(process.env.CAPTURE_HELPER_TEST_NATIVE_BIN);
   }
   const candidates = [
     join(ROOT, 'native', 'capture-helper'),
     join(ROOT, '.build', 'apple', 'Products', 'Release', 'capture-helper'),
+    join(ROOT, '.build', 'out', 'Products', 'Release', 'capture-helper'),
     join(ROOT, '.build', 'release', 'capture-helper'),
   ];
   for (const candidate of candidates) {
     if (existsSync(candidate)) return candidate;
   }
   return null;
+}
+
+function prepareWrapperForBinary(tempRoot, nativeBin) {
+  const packageNative = join(ROOT, 'native', 'capture-helper');
+  const packageSha = join(ROOT, 'native', 'capture-helper.sha256');
+  // When testing a release binary other than ROOT/native/capture-helper while a bundled
+  // checksum file exists in ROOT, stage a minimal wrapper tree without the mismatched
+  // checksum file so CAPTURE_HELPER_PATH selects `nativeBin` rather than falling back.
+  if (resolve(nativeBin) === resolve(packageNative) || !existsSync(packageSha)) {
+    return WRAPPER;
+  }
+  const stageRoot = join(tempRoot, 'wrapper-stage');
+  mkdirSync(join(stageRoot, 'bin'), { recursive: true });
+  mkdirSync(join(stageRoot, 'scripts', 'lib'), { recursive: true });
+  copyFileSync(join(ROOT, 'bin', 'capture-helper.js'), join(stageRoot, 'bin', 'capture-helper.js'));
+  copyFileSync(join(ROOT, 'scripts', 'lib', 'native-binary.js'), join(stageRoot, 'scripts', 'lib', 'native-binary.js'));
+  copyFileSync(join(ROOT, 'package.json'), join(stageRoot, 'package.json'));
+  return join(stageRoot, 'bin', 'capture-helper.js');
 }
 
 async function runSignalScenario({
@@ -31,6 +50,8 @@ async function runSignalScenario({
   direct = false,
   stallBeforeFirstFrame = false,
   outputPath = null,
+  extraEnv = {},
+  signalProcessGroup = false,
 }) {
   const dir = mkdtempSync(join(tmpdir(), 'capture-helper-sig-'));
   const socketPath = `/tmp/ch-js-${process.pid}-${Math.random().toString(16).slice(2, 10)}.sock`;
@@ -46,6 +67,7 @@ async function runSignalScenario({
     CAPTURE_HELPER_ALLOW_HEADLESS_BROKER: '1',
     CAPTURE_HELPER_SKIP_UPDATE_CHECK: '1',
     CAPTURE_HELPER_TEST_INTERRUPT_AFTER_FRAMES: stallBeforeFirstFrame ? '0' : '10000',
+    ...extraEnv,
   };
   if (direct) {
     env.CAPTURE_HELPER_NO_BROKER = '1';
@@ -58,7 +80,11 @@ async function runSignalScenario({
 
   let child;
   try {
-    child = spawn(executable, finalArgs, { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    child = spawn(executable, finalArgs, {
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      detached: signalProcessGroup,
+    });
     let stderr = '';
     let ready = false;
     child.stderr.setEncoding('utf8');
@@ -77,8 +103,12 @@ async function runSignalScenario({
     assert.equal(ready, true, `Process did not emit ${readyToken} within 5s. stderr=${stderr}`);
 
     const started = Date.now();
-    child.kill(signal);
-    const exit = await waitForClose(child, 3000);
+    if (signalProcessGroup) {
+      process.kill(-child.pid, signal);
+    } else {
+      child.kill(signal);
+    }
+    const exit = await waitForClose(child, 3000, signalProcessGroup);
     const elapsedMs = Date.now() - started;
 
     const outputExists = resolvedOutput ? existsSync(resolvedOutput) : false;
@@ -107,7 +137,8 @@ async function runSignalScenario({
   } finally {
     if (child && child.exitCode === null && child.signalCode === null) {
       try {
-        child.kill('SIGKILL');
+        if (signalProcessGroup) process.kill(-child.pid, 'SIGKILL');
+        else child.kill('SIGKILL');
       } catch {}
     }
     rmSync(dir, { recursive: true, force: true });
@@ -115,11 +146,12 @@ async function runSignalScenario({
   }
 }
 
-function waitForClose(child, timeoutMs) {
+function waitForClose(child, timeoutMs, signalProcessGroup = false) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       try {
-        child.kill('SIGKILL');
+        if (signalProcessGroup) process.kill(-child.pid, 'SIGKILL');
+        else child.kill('SIGKILL');
       } catch {}
       reject(new Error(`Process did not exit within ${timeoutMs}ms after signal`));
     }, timeoutMs);
@@ -200,18 +232,53 @@ test('release native binary exits cleanly on SIGINT/SIGTERM in framed and direct
   assert.ok(stalled.elapsedMs < 2000, `stalled SIGINT took ${stalled.elapsedMs}ms`);
   assert.equal(stalled.outputExists, false);
 
-  // Wrapper invocation (bin/capture-helper.js) must forward SIGINT and preserve exit 0.
-  if (existsSync(join(ROOT, 'native', 'capture-helper'))) {
+  // Wrapper invocation (bin/capture-helper.js) must always test the selected release binary
+  // and handle both direct SIGINT and a terminal process-group Ctrl-C (SIGINT delivered to
+  // both wrapper and native child, then forwarded by the wrapper) with graceful MP4 finalization.
+  const wrapperTempRoot = mkdtempSync(join(tmpdir(), 'capture-helper-wrap-stage-'));
+  try {
+    const wrapperPath = prepareWrapperForBinary(wrapperTempRoot, nativeBin);
+    const wrapperEnv = { CAPTURE_HELPER_PATH: nativeBin };
+
     const wrapped = await runSignalScenario({
       executable: process.execPath,
-      args: [WRAPPER, 'record', '--framed', '--window-id', '1', '--output', '__OUT__', '--no-update-check'],
+      args: [wrapperPath, 'record', '--framed', '--window-id', '1', '--output', '__OUT__', '--no-update-check'],
       signal: 'SIGINT',
       readyToken: '"record_ready"',
       direct: false,
       outputPath: 'wrapped.mp4',
+      extraEnv: wrapperEnv,
     });
     assert.deepEqual(wrapped.exit, { code: 0, signal: null }, wrapped.stderr);
     assert.ok(wrapped.elapsedMs < 2500, `wrapped SIGINT took ${wrapped.elapsedMs}ms`);
+    assert.ok(wrapped.stderr.includes('"record_complete"'), wrapped.stderr);
     assert.ok(wrapped.outputExists && wrapped.outputSize > 0);
+    assert.ok(wrapped.timingExists && Array.isArray(wrapped.timing.frames_ms) && wrapped.timing.frames_ms.length > 0);
+
+    // Terminal Ctrl-C sends SIGINT to the entire process group (wrapper + native child),
+    // and the wrapper forwards SIGINT to the child a second time. Both broker and direct
+    // modes must finalize gracefully with exit 0 (never force-exiting with 130).
+    for (const direct of [false, true]) {
+      const pgRes = await runSignalScenario({
+        executable: process.execPath,
+        args: [wrapperPath, 'record', '--framed', '--window-id', '1', '--output', '__OUT__', '--no-update-check'],
+        signal: 'SIGINT',
+        readyToken: '"record_ready"',
+        direct,
+        outputPath: `pg-direct-${direct}.mp4`,
+        extraEnv: wrapperEnv,
+        signalProcessGroup: true,
+      });
+      assert.deepEqual(pgRes.exit, { code: 0, signal: null }, `process-group SIGINT direct=${direct}: ${pgRes.stderr}`);
+      assert.ok(pgRes.elapsedMs < 2500, `process-group SIGINT direct=${direct} took ${pgRes.elapsedMs}ms`);
+      assert.ok(pgRes.stderr.includes('"record_complete"'), `process-group SIGINT direct=${direct}: ${pgRes.stderr}`);
+      assert.ok(pgRes.outputExists && pgRes.outputSize > 0, `process-group SIGINT direct=${direct} empty mp4`);
+      assert.ok(
+        pgRes.timingExists && Array.isArray(pgRes.timing.frames_ms) && pgRes.timing.frames_ms.length > 0,
+        `process-group SIGINT direct=${direct} missing timing sidecar`,
+      );
+    }
+  } finally {
+    rmSync(wrapperTempRoot, { recursive: true, force: true });
   }
 });
