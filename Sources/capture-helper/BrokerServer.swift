@@ -253,6 +253,7 @@ final class BrokerServer: @unchecked Sendable {
         stateLock.withLock {
             signalSources = sources
         }
+        ProcessSignalStore.retain(sources)
     }
 
     private func armIdleTimerLocked() {

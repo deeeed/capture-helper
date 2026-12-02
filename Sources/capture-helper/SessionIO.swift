@@ -1,6 +1,55 @@
 import Darwin
 import Foundation
 
+/// Retains process-lifetime DispatchSourceSignal instances in global storage so
+/// Swift -O ARC lifetime shortening cannot deallocate them while SIGINT/SIGTERM
+/// are set to SIG_IGN.
+enum ProcessSignalStore {
+    private static let lock = NSLock()
+    private static var sources: [DispatchSourceSignal] = []
+
+    static func retain(_ newSources: [DispatchSourceSignal]) {
+        lock.withLock {
+            sources.append(contentsOf: newSources)
+        }
+    }
+}
+
+enum SignalDisposition: Equatable {
+    case graceful
+    case ignoreDuplicate
+    case forceExit
+}
+
+/// Coordinates first-signal graceful shutdown, short-window duplicate debouncing
+/// (e.g. a single terminal Ctrl-C delivered to both the Node wrapper and its
+/// native child in the same process group, followed immediately by the wrapper
+/// forwarding SIGINT again), and deliberate second-signal forced exit.
+final class GracefulSignalGate: @unchecked Sendable {
+    static let defaultDuplicateDebounceNanoseconds: UInt64 = 500_000_000 // 500ms
+
+    private let lock = NSLock()
+    private let duplicateDebounceNanoseconds: UInt64
+    private var firstSignalUptimeNanoseconds: UInt64?
+
+    init(duplicateDebounceNanoseconds: UInt64 = GracefulSignalGate.defaultDuplicateDebounceNanoseconds) {
+        self.duplicateDebounceNanoseconds = duplicateDebounceNanoseconds
+    }
+
+    func receive(nowUptimeNanoseconds: UInt64 = DispatchTime.now().uptimeNanoseconds) -> SignalDisposition {
+        lock.withLock {
+            guard let first = firstSignalUptimeNanoseconds else {
+                firstSignalUptimeNanoseconds = nowUptimeNanoseconds
+                return .graceful
+            }
+            if nowUptimeNanoseconds >= first && (nowUptimeNanoseconds - first) < duplicateDebounceNanoseconds {
+                return .ignoreDuplicate
+            }
+            return .forceExit
+        }
+    }
+}
+
 final class SessionIO: @unchecked Sendable {
     static let maxStdinBufferBytes = 1024 * 1024
 
@@ -104,18 +153,29 @@ final class SessionIO: @unchecked Sendable {
     }
 
     /// Installs process SIGINT/SIGTERM handlers forwarding into this SessionIO (for direct/no-broker mode).
+    @discardableResult
     func installDirectSignalHandlers() -> [DispatchSourceSignal] {
+        let signalGate = GracefulSignalGate()
         signal(SIGINT, SIG_IGN)
         signal(SIGTERM, SIG_IGN)
         let queue = DispatchQueue(label: "direct-signals")
-        return [SIGINT, SIGTERM].map { sig in
+        let sources = [SIGINT, SIGTERM].map { sig in
             let source = DispatchSource.makeSignalSource(signal: sig, queue: queue)
             source.setEventHandler { [weak self] in
-                self?.deliverSignal(sig)
+                switch signalGate.receive() {
+                case .graceful:
+                    self?.deliverSignal(sig)
+                case .ignoreDuplicate:
+                    break
+                case .forceExit:
+                    Darwin._exit(128 + sig)
+                }
             }
             source.resume()
             return source
         }
+        ProcessSignalStore.retain(sources)
+        return sources
     }
 
     // MARK: - Path resolution

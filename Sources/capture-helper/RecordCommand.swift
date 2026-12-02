@@ -84,6 +84,10 @@ func runRecord(_ config: Config, session: SessionIO) async throws -> Int32 {
     let reservedPaths = try ActiveRecordingPaths.reserve(outputURL: outputURL)
     defer { ActiveRecordingPaths.release(reservedPaths) }
 
+    if session.isCancelled {
+        throw CaptureError.recordFailed("recording cancelled before capture started")
+    }
+
     let outputDir = outputURL.deletingLastPathComponent().path
     let fm = FileManager.default
     if !fm.fileExists(atPath: outputDir) {
@@ -123,6 +127,10 @@ func runRecord(_ config: Config, session: SessionIO) async throws -> Int32 {
         source = .window(SCContentFilter(desktopIndependentWindow: window), streamConfig)
         start["selector"] = resolved.selector
         start["windowId"] = Int(window.windowID)
+    }
+
+    if session.isCancelled {
+        throw CaptureError.recordFailed("recording cancelled before capture started")
     }
 
     let delegate = try NativeRecordDelegate(
@@ -802,16 +810,26 @@ private func waitForRecordStop(
         session.onCancel(resumeOnce)
 
         if config.durationSeconds == nil && config.framed {
-            let task = Task {
-                while let line = await session.nextStdinLine() {
-                    if Task.isCancelled { break }
-                    handleRecordControlLine(line, delegate: delegate, session: session, stop: resumeOnce)
+            let shouldStartStdin = state.lock.withLock { !state.didResume }
+            if shouldStartStdin {
+                let task = Task {
+                    while let line = await session.nextStdinLine() {
+                        if Task.isCancelled { break }
+                        handleRecordControlLine(line, delegate: delegate, session: session, stop: resumeOnce)
+                    }
+                    resumeOnce()
                 }
-                resumeOnce()
+                let cancelImmediately: Bool = state.lock.withLock {
+                    if state.didResume {
+                        return true
+                    }
+                    state.stdinTask = task
+                    return false
+                }
+                if cancelImmediately {
+                    task.cancel()
+                }
             }
-            state.lock.lock()
-            state.stdinTask = task
-            state.lock.unlock()
         }
     }
 

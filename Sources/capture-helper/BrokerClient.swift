@@ -62,7 +62,7 @@ func runBrokerClient(_ config: Config) -> Never {
     // Forward SIGINT/SIGTERM to the broker so active recordings finalize cleanly before exit.
     // Arm the grace timer BEFORE attempting socket writes, and send the frame off-queue so a
     // blocked socket write can never delay the grace timeout or block a second forced signal.
-    let signalState = ClientSignalState()
+    let signalGate = GracefulSignalGate()
     signal(SIGINT, SIG_IGN)
     signal(SIGTERM, SIG_IGN)
     let signalQueue = DispatchQueue(label: "broker-client-signals")
@@ -72,8 +72,8 @@ func runBrokerClient(_ config: Config) -> Never {
     let signalSources = [SIGINT, SIGTERM].map { sig in
         let source = DispatchSource.makeSignalSource(signal: sig, queue: signalQueue)
         source.setEventHandler {
-            let firstSignal = signalState.markSignaled()
-            if firstSignal {
+            switch signalGate.receive() {
+            case .graceful:
                 graceTimerQueue.asyncAfter(deadline: .now() + signalGraceSeconds) {
                     _ = Darwin.shutdown(fd, SHUT_RDWR)
                     Darwin._exit(128 + sig)
@@ -81,7 +81,9 @@ func runBrokerClient(_ config: Config) -> Never {
                 sendSignalQueue.async {
                     _ = sendFrame(.signal, BrokerWire.encodeInt32Payload(sig))
                 }
-            } else {
+            case .ignoreDuplicate:
+                break
+            case .forceExit:
                 _ = Darwin.shutdown(fd, SHUT_RDWR)
                 Darwin._exit(128 + sig)
             }
@@ -89,7 +91,7 @@ func runBrokerClient(_ config: Config) -> Never {
         source.resume()
         return source
     }
-    _ = signalSources // keep alive for process lifetime
+    ProcessSignalStore.retain(signalSources)
 
     // Only read client stdin for interactive framed sessions so non-interactive commands
     // never consume bytes from a parent shell pipeline.
@@ -140,19 +142,6 @@ func runBrokerClient(_ config: Config) -> Never {
             Darwin.close(fd)
             logErrorMessage(code: "stream_stopped", message: "capture-helper broker connection closed unexpectedly")
             exit(1)
-        }
-    }
-}
-
-private final class ClientSignalState: @unchecked Sendable {
-    private let lock = NSLock()
-    private var signaled = false
-
-    func markSignaled() -> Bool {
-        lock.withLock {
-            if signaled { return false }
-            signaled = true
-            return true
         }
     }
 }
