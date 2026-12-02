@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-02
+
+### Fixed
+
+- Retained `DispatchSourceSignal` instances for `SIGINT`/`SIGTERM` in a static `ProcessSignalStore` so Swift `-O` release ARC optimization no longer drops signal handlers immediately after setup (which previously left `record` and `stream --framed` hanging on `SIGINT`/`SIGTERM` in `0.4.0`–`0.4.1`).
+- Added a 500ms monotonic `GracefulSignalGate` debounce so terminal Ctrl-C process-group `SIGINT` plus wrapper forwarding stops cleanly instead of triggering immediate forced exit (`130`).
+
 ## [0.4.1] - 2026-12-02
 
 ### Fixed
