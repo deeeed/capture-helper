@@ -89,7 +89,7 @@ func runBrokerClient(_ config: Config) -> Never {
         source.resume()
         return source
     }
-    _ = signalSources // keep alive for process lifetime
+    ProcessSignalStore.retain(signalSources)
 
     // Only read client stdin for interactive framed sessions so non-interactive commands
     // never consume bytes from a parent shell pipeline.

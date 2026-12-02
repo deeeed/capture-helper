@@ -1,6 +1,20 @@
 import Darwin
 import Foundation
 
+/// Retains process-lifetime DispatchSourceSignal instances in global storage so
+/// Swift -O ARC lifetime shortening cannot deallocate them while SIGINT/SIGTERM
+/// are set to SIG_IGN.
+enum ProcessSignalStore {
+    private static let lock = NSLock()
+    private static var sources: [DispatchSourceSignal] = []
+
+    static func retain(_ newSources: [DispatchSourceSignal]) {
+        lock.withLock {
+            sources.append(contentsOf: newSources)
+        }
+    }
+}
+
 final class SessionIO: @unchecked Sendable {
     static let maxStdinBufferBytes = 1024 * 1024
 
@@ -104,18 +118,39 @@ final class SessionIO: @unchecked Sendable {
     }
 
     /// Installs process SIGINT/SIGTERM handlers forwarding into this SessionIO (for direct/no-broker mode).
+    @discardableResult
     func installDirectSignalHandlers() -> [DispatchSourceSignal] {
+        final class DirectSignalState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var signaled = false
+
+            func markSignaled() -> Bool {
+                lock.withLock {
+                    if signaled { return false }
+                    signaled = true
+                    return true
+                }
+            }
+        }
+
+        let signalState = DirectSignalState()
         signal(SIGINT, SIG_IGN)
         signal(SIGTERM, SIG_IGN)
         let queue = DispatchQueue(label: "direct-signals")
-        return [SIGINT, SIGTERM].map { sig in
+        let sources = [SIGINT, SIGTERM].map { sig in
             let source = DispatchSource.makeSignalSource(signal: sig, queue: queue)
             source.setEventHandler { [weak self] in
-                self?.deliverSignal(sig)
+                if signalState.markSignaled() {
+                    self?.deliverSignal(sig)
+                } else {
+                    Darwin._exit(128 + sig)
+                }
             }
             source.resume()
             return source
         }
+        ProcessSignalStore.retain(sources)
+        return sources
     }
 
     // MARK: - Path resolution

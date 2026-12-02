@@ -84,8 +84,7 @@ func runDirect(_ config: Config) -> Never {
     }
 
     let session = SessionIO.direct(config: config)
-    let signalSources = session.installDirectSignalHandlers()
-    _ = signalSources
+    session.installDirectSignalHandlers()
 
     let needsStdin = config.framed && (
         config.command == .capture || (config.command == .record && config.durationSeconds == nil)

@@ -927,6 +927,193 @@ final class CaptureHelperTests: XCTestCase {
         try waitForBrokerIdleExit(dir: dir, socketPath: socketPath)
     }
 
+    func testRecordFramedAndNonFramedExitCleanlyOnSIGINTAndSIGTERMInBrokerAndDirectModes() throws {
+        let cases: [(name: String, framed: Bool, direct: Bool, signal: Int32)] = [
+            ("broker-framed-sigint", true, false, SIGINT),
+            ("broker-framed-sigterm", true, false, SIGTERM),
+            ("broker-nonframed-sigint", false, false, SIGINT),
+            ("broker-nonframed-sigterm", false, false, SIGTERM),
+            ("direct-framed-sigint", true, true, SIGINT),
+            ("direct-framed-sigterm", true, true, SIGTERM),
+            ("direct-nonframed-sigint", false, true, SIGINT),
+            ("direct-nonframed-sigterm", false, true, SIGTERM)
+        ]
+
+        for testCase in cases {
+            let dir = try makeTempDirectory()
+            let output = dir.appendingPathComponent("\(testCase.name).mp4").path
+            let log = dir.appendingPathComponent("\(testCase.name).jsonl")
+            let stdin = testCase.framed ? Pipe() : nil
+            defer {
+                try? stdin?.fileHandleForWriting.close()
+                try? stdin?.fileHandleForReading.close()
+            }
+
+            let socketPath: String?
+            var env: [String: String]
+            if testCase.direct {
+                env = directAccessEnvironment(dir)
+                socketPath = nil
+            } else {
+                let (brokerEnv, sock) = makeBrokerEnvironment(dir, idleTimeout: 0.3)
+                env = brokerEnv
+                socketPath = sock
+            }
+            env["CAPTURE_HELPER_TEST_INTERRUPT_AFTER_FRAMES"] = "10000"
+
+            var args = ["record"]
+            if testCase.framed { args.append("--framed") }
+            args += ["--window-id", "1", "--output", output]
+
+            let proc = try startBackgroundHelper(
+                arguments: args,
+                environment: env,
+                stdin: stdin,
+                stderrLog: log
+            )
+            try waitUntil(timeout: 5) {
+                (try? String(contentsOf: log).contains("\"record_ready\"")) == true
+            }
+
+            let signalSent = Date()
+            XCTAssertEqual(kill(proc.processIdentifier, testCase.signal), 0, testCase.name)
+            try waitUntil(timeout: 3) { !proc.isRunning }
+            let elapsed = Date().timeIntervalSince(signalSent)
+            let logText = try String(contentsOf: log)
+
+            XCTAssertEqual(proc.terminationReason, .exit, "\(testCase.name): \(logText)")
+            XCTAssertEqual(proc.terminationStatus, 0, "\(testCase.name): \(logText)")
+            XCTAssertLessThan(elapsed, 2.5, "\(testCase.name) took \(elapsed)s to stop")
+
+            let events = try parseJSONEvents(logText)
+            let complete = try XCTUnwrap(events.last { ($0["type"] as? String) == "record_complete" }, "\(testCase.name): \(logText)")
+            XCTAssertEqual(complete["output"] as? String, output, testCase.name)
+            XCTAssertGreaterThan(complete["frames"] as? Int ?? 0, 0, testCase.name)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: output), testCase.name)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: output + ".timing.json"), testCase.name)
+
+            if let socketPath {
+                try waitForBrokerIdleExit(dir: dir, socketPath: socketPath)
+            } else {
+                try assertAccessReleased(dir)
+            }
+        }
+    }
+
+    func testRecordFramedBeforeFirstFrameExitsPromptlyOnSIGINT() throws {
+        for direct in [false, true] {
+            let dir = try makeTempDirectory()
+            let output = dir.appendingPathComponent("zero-frames.mp4").path
+            let log = dir.appendingPathComponent("zero-frames.jsonl")
+            let stdin = Pipe()
+            defer {
+                try? stdin.fileHandleForWriting.close()
+                try? stdin.fileHandleForReading.close()
+            }
+
+            let socketPath: String?
+            var env: [String: String]
+            if direct {
+                env = directAccessEnvironment(dir)
+                socketPath = nil
+            } else {
+                let (brokerEnv, sock) = makeBrokerEnvironment(dir, idleTimeout: 0.3)
+                env = brokerEnv
+                socketPath = sock
+            }
+            env["CAPTURE_HELPER_TEST_INTERRUPT_AFTER_FRAMES"] = "0"
+            env["CAPTURE_HELPER_TEST_STALL_BEFORE_FIRST_FRAME"] = "1"
+
+            let proc = try startBackgroundHelper(
+                arguments: ["record", "--framed", "--window-id", "1", "--output", output],
+                environment: env,
+                stdin: stdin,
+                stderrLog: log
+            )
+            try waitUntil(timeout: 5) {
+                (try? String(contentsOf: log).contains("\"record_waiting\"")) == true
+            }
+
+            let signalSent = Date()
+            XCTAssertEqual(kill(proc.processIdentifier, SIGINT), 0)
+            try waitUntil(timeout: 2.0) { !proc.isRunning }
+            let elapsed = Date().timeIntervalSince(signalSent)
+            let logText = try String(contentsOf: log)
+
+            XCTAssertEqual(proc.terminationReason, .exit, logText)
+            XCTAssertEqual(proc.terminationStatus, 1, logText)
+            XCTAssertLessThan(elapsed, 2.0, "expected prompt exit before 3s first-frame timer, took \(elapsed)s")
+            XCTAssertTrue(logText.contains("recording finished before any frames were captured"), logText)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: output))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: output + ".timing.json"))
+
+            if let socketPath {
+                try waitForBrokerIdleExit(dir: dir, socketPath: socketPath)
+            } else {
+                try assertAccessReleased(dir)
+            }
+        }
+    }
+
+    func testStreamFramedExitsCleanlyOnSIGINTAndSIGTERMInBrokerAndDirectModes() throws {
+        let cases: [(name: String, direct: Bool, signal: Int32)] = [
+            ("broker-stream-sigint", false, SIGINT),
+            ("broker-stream-sigterm", false, SIGTERM),
+            ("direct-stream-sigint", true, SIGINT),
+            ("direct-stream-sigterm", true, SIGTERM)
+        ]
+
+        for testCase in cases {
+            let dir = try makeTempDirectory()
+            let log = dir.appendingPathComponent("\(testCase.name).jsonl")
+            let stdoutFile = dir.appendingPathComponent("\(testCase.name).bin")
+            let stdin = Pipe()
+            defer {
+                try? stdin.fileHandleForWriting.close()
+                try? stdin.fileHandleForReading.close()
+            }
+
+            let socketPath: String?
+            var env: [String: String]
+            if testCase.direct {
+                env = directAccessEnvironment(dir)
+                socketPath = nil
+            } else {
+                let (brokerEnv, sock) = makeBrokerEnvironment(dir, idleTimeout: 0.3)
+                env = brokerEnv
+                socketPath = sock
+            }
+            env["CAPTURE_HELPER_TEST_INTERRUPT_AFTER_FRAMES"] = "10000"
+
+            let proc = try startBackgroundHelper(
+                arguments: ["stream", "--framed", "--window-id", "1"],
+                environment: env,
+                stdin: stdin,
+                stdoutLog: stdoutFile,
+                stderrLog: log
+            )
+            try waitUntil(timeout: 5) {
+                (try? String(contentsOf: log).contains("\"added\"")) == true
+            }
+
+            let signalSent = Date()
+            XCTAssertEqual(kill(proc.processIdentifier, testCase.signal), 0, testCase.name)
+            try waitUntil(timeout: 3) { !proc.isRunning }
+            let elapsed = Date().timeIntervalSince(signalSent)
+            let logText = try String(contentsOf: log)
+
+            XCTAssertEqual(proc.terminationReason, .exit, "\(testCase.name): \(logText)")
+            XCTAssertEqual(proc.terminationStatus, 0, "\(testCase.name): \(logText)")
+            XCTAssertLessThan(elapsed, 2.5, "\(testCase.name) took \(elapsed)s to stop")
+
+            if let socketPath {
+                try waitForBrokerIdleExit(dir: dir, socketPath: socketPath)
+            } else {
+                try assertAccessReleased(dir)
+            }
+        }
+    }
+
     private func readFirstChunk(from handle: FileHandle, timeout: TimeInterval) -> Data? {
         let fd = handle.fileDescriptor
         let deadline = Date().addingTimeInterval(timeout)
@@ -1169,6 +1356,11 @@ final class CaptureHelperTests: XCTestCase {
     }
 
     private func helperURL() -> URL {
+        if let override = ProcessInfo.processInfo.environment["CAPTURE_HELPER_TEST_BINARY"],
+           !override.isEmpty,
+           FileManager.default.isExecutableFile(atPath: override) {
+            return URL(fileURLWithPath: override)
+        }
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
