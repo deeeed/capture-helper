@@ -1,4 +1,8 @@
-# @siteed/capture-helper
+# @siteed/capture-helper (Deprecated — Moved to `@farmslot/capture-helper`)
+
+> **Moved:** `capture-helper` now lives in the Farmslot monorepo at [`deeeed/farmslot/packages/capture-helper`](https://github.com/deeeed/farmslot/tree/main/packages/capture-helper) and is published on npm as **`@farmslot/capture-helper`**.
+>
+> Replace `@siteed/capture-helper` with `@farmslot/capture-helper` (`npm i -g @farmslot/capture-helper`). This standalone repository is kept for historical reference only.
 
 Generic window capture helper for agents, automation tools, and evidence pipelines — macOS (ScreenCaptureKit) and Linux/X11 (XComposite + ffmpeg).
 
