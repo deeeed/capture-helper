@@ -100,6 +100,7 @@ func runRecord(_ config: Config, session: SessionIO) async throws -> Int32 {
     if fm.fileExists(atPath: priorTiming) { try fm.removeItem(atPath: priorTiming) }
 
     let source: RecordSource
+    var targetWindowID: CGWindowID?
     var start: [String: Any] = ["type": "record_start", "engine": "native", "output": outputPath]
     let outW: Int
     let outH: Int
@@ -127,6 +128,7 @@ func runRecord(_ config: Config, session: SessionIO) async throws -> Int32 {
         source = .window(SCContentFilter(desktopIndependentWindow: window), streamConfig)
         start["selector"] = resolved.selector
         start["windowId"] = Int(window.windowID)
+        targetWindowID = window.windowID
     }
 
     if session.isCancelled {
@@ -138,6 +140,7 @@ func runRecord(_ config: Config, session: SessionIO) async throws -> Int32 {
         width: outW,
         height: outH,
         maxFps: config.maxFps,
+        windowID: targetWindowID,
         session: session
     )
     defer { delegate.clearStopHandler() }
@@ -178,8 +181,11 @@ func runRecord(_ config: Config, session: SessionIO) async throws -> Int32 {
     let waitResult = await waitForRecordStop(config: config, delegate: delegate, session: session)
     defer { waitResult.stdinTask?.cancel() }
 
+    // A target still suspended at stop is reported as lost rather than complete.
+    delegate.failIfTargetStillSuspended()
     // A stream ScreenCaptureKit already stopped needs no stop call; a stop that races such an error is moot.
-    if delegate.streamFailure() == nil {
+    // A target loss detected by the recorder itself leaves the SCStream running, so it still needs the stop call.
+    if delegate.streamFailure() == nil || delegate.failureLeftStreamRunning {
         do {
             try await stop()
         } catch {
@@ -219,23 +225,25 @@ func runRecord(_ config: Config, session: SessionIO) async throws -> Int32 {
         throw CaptureError.recordFailed("recording produced an empty file: \(outputPath)")
     }
 
+    let health = delegate.sourceHealth()
     if let streamError {
+        var context: [String: Any] = ["output": outputPath, "recording_id": delegate.recordingId, "timing_path": timingPath, "bytes": size]
+        context.merge(health) { current, _ in current }
         session.logStreamInterrupted(
             frames: delegate.writtenFrames,
             mediaTimeMs: delegate.lastMediaTimeMs,
             cause: streamError,
-            context: ["output": outputPath, "recording_id": delegate.recordingId, "timing_path": timingPath, "bytes": size]
+            context: context
         )
     } else {
-        session.logEvent(
-            ("type", "record_complete"),
-            ("engine", "native"),
-            ("output", outputPath),
-            ("frames", delegate.writtenFrames),
-            ("recording_id", delegate.recordingId),
-            ("timing_path", timingPath),
-            ("bytes", size)
-        )
+        var event: [String: Any] = [
+            "type": "record_complete", "engine": "native", "output": outputPath, "frames": delegate.writtenFrames,
+            "recording_id": delegate.recordingId, "timing_path": timingPath, "bytes": size
+        ]
+        event.merge(health) { current, _ in current }
+        // Coverage was lost for a while even though the target came back.
+        event["degraded"] = !((health["suspended_intervals_ms"] as? [[Any]]) ?? []).isEmpty
+        session.emitJSONLine(event, toStderr: true)
     }
 
     if config.openOutput {
@@ -270,6 +278,16 @@ private final class NativeRecordDelegate: NSObject, SCStreamOutput, SCStreamDele
     private var frameCount = 0
     private var streamError: Error?
     private var snapshotsStopped = false
+    private var localFailure = false
+    private let windowID: CGWindowID?
+    // Source health, guarded by latestFrameLock. Times are media ms relative to the first written frame.
+    private var sourceSamples: [[Any]] = []
+    private var statusCounts: [String: Int] = [:]
+    private var lastCompleteSourcePts: CMTime = .invalid
+    private var suspendedSince: Double?
+    private var suspendedIntervals: [[Any]] = []
+    private var writerNotReadyDrops = 0
+    private var livenessTimer: DispatchSourceTimer?
     private var stopHandler: (() -> Void)?
     private let stopLock = NSLock()
     private let latestFrameLock = NSLock()
@@ -283,8 +301,9 @@ private final class NativeRecordDelegate: NSObject, SCStreamOutput, SCStreamDele
         }
     }
 
-    init(outputURL: URL, width: Int, height: Int, maxFps: Int32, session: SessionIO) throws {
+    init(outputURL: URL, width: Int, height: Int, maxFps: Int32, windowID: CGWindowID? = nil, session: SessionIO) throws {
         self.outputURL = outputURL
+        self.windowID = windowID
         self.maxFps = maxFps
         self.session = session
 
@@ -334,6 +353,10 @@ private final class NativeRecordDelegate: NSObject, SCStreamOutput, SCStreamDele
 
     func streamDidStop(with error: Error) {
         stopLock.lock()
+        guard streamError == nil else {
+            stopLock.unlock()
+            return
+        }
         streamError = error
         snapshotsStopped = true
         let stop = stopHandler
@@ -356,6 +379,119 @@ private final class NativeRecordDelegate: NSObject, SCStreamOutput, SCStreamDele
         stopLock.withLock { stopHandler = nil }
     }
 
+    var failureLeftStreamRunning: Bool {
+        stopLock.withLock { localFailure }
+    }
+
+    /// Ends the recording as interrupted when the recorder itself saw the target go away.
+    private func failLocally(_ reason: String, status: String) {
+        let first = stopLock.withLock { () -> Bool in
+            guard streamError == nil else { return false }
+            localFailure = true
+            return true
+        }
+        guard first else { return }
+        let error = NSError(domain: "capture-helper.target", code: 1, userInfo: [
+            NSLocalizedDescriptionKey: reason, "frame_status": status
+        ])
+        streamDidStop(with: error)
+    }
+
+    func failIfTargetStillSuspended() {
+        let since = latestFrameLock.withLock { suspendedSince }
+        guard let since else { return }
+        failLocally(String(format: "target window stopped producing frames at media %.0f ms and had not resumed when the recording stopped", since), status: "suspended")
+    }
+
+    /// Per-sample ScreenCaptureKit status, kept for the timing sidecar and terminal events.
+    func sourceHealth() -> [String: Any] {
+        latestFrameLock.withLock {
+            var health: [String: Any] = [
+                "source_status_counts": statusCounts,
+                "writer_not_ready_drops": writerNotReadyDrops,
+                "suspended_intervals_ms": suspendedIntervals
+            ]
+            if lastCompleteSourcePts.isValid, let firstPts {
+                health["last_complete_media_ms"] = CMTimeGetSeconds(CMTimeSubtract(lastCompleteSourcePts, firstPts)) * 1000
+                health["last_complete_source_time_ms"] = CMTimeGetSeconds(lastCompleteSourcePts) * 1000
+            }
+            if let suspendedSince { health["suspended_since_media_ms"] = suspendedSince }
+            return health
+        }
+    }
+
+    private func windowStillExists() -> Bool {
+        guard let windowID else { return true }
+        let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]] ?? []
+        return list.contains { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowID }
+    }
+
+    /// While the source is suspended, poll the window server so a lost target ends the recording promptly.
+    /// On macOS 26 a minimized window also drops out of CGWindowListCopyWindowInfo, so minimize ends the
+    /// recording too; ScreenCaptureKit itself fails such a stream with -3815 on restore on some displays.
+    private func startLivenessWatch() {
+        guard windowID != nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "record-liveness-\(recordingId)"))
+        timer.schedule(deadline: .now(), repeating: .milliseconds(250))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let suspended = self.latestFrameLock.withLock { self.suspendedSince != nil }
+            if !suspended {
+                self.stopLivenessWatch()
+            } else if !self.windowStillExists() {
+                self.stopLivenessWatch()
+                self.failLocally("target window left the window server list (closed or minimized)", status: "suspended")
+            }
+        }
+        latestFrameLock.withLock {
+            livenessTimer?.cancel()
+            livenessTimer = timer
+        }
+        timer.resume()
+    }
+
+    private func stopLivenessWatch() {
+        let timer = latestFrameLock.withLock { () -> DispatchSourceTimer? in
+            let current = livenessTimer
+            livenessTimer = nil
+            return current
+        }
+        timer?.cancel()
+    }
+
+    private func recordSourceStatus(_ status: SCFrameStatus?, raw: Int?, pts: CMTime) -> (name: String, transition: String?) {
+        let name: String
+        switch status {
+        case .complete: name = "complete"
+        case .idle: name = "idle"
+        case .blank: name = "blank"
+        case .suspended: name = "suspended"
+        case .started: name = "started"
+        case .stopped: name = "stopped"
+        default: name = raw.map { "unknown_\($0)" } ?? "missing"
+        }
+        return latestFrameLock.withLock {
+            statusCounts[name, default: 0] += 1
+            let media: Double? = (pts.isNumeric && firstPts != nil) ? CMTimeGetSeconds(CMTimeSubtract(pts, firstPts!)) * 1000 : nil
+            if let media { sourceSamples.append([media, name]) }
+            var transition: String?
+            if name == "complete" {
+                if pts.isNumeric { lastCompleteSourcePts = pts }
+                if let since = suspendedSince {
+                    suspendedIntervals.append([since, media ?? NSNull()])
+                    suspendedSince = nil
+                    transition = "resumed"
+                }
+            } else if name == "blank" || name == "suspended" || name == "stopped" || name.hasPrefix("unknown") || name == "missing" {
+                if suspendedSince == nil, firstPts != nil {
+                    suspendedSince = media ?? (lastWrittenPts.isValid ? CMTimeGetSeconds(lastWrittenPts) * 1000 : 0)
+                    transition = "suspended"
+                }
+            }
+            return (name, transition)
+        }
+    }
+
     func streamFailure() -> Error? {
         stopLock.withLock { streamError }
     }
@@ -366,9 +502,27 @@ private final class NativeRecordDelegate: NSObject, SCStreamOutput, SCStreamDele
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, !didFinish else { return }
-        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-              let status = attachments.first?[.status] as? Int,
-              status == SCFrameStatus.complete.rawValue else { return }
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]]
+        let rawStatus = attachments?.first?[.status] as? Int
+        let frameStatus = rawStatus.flatMap(SCFrameStatus.init(rawValue:))
+        let sourcePts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let (statusName, transition) = recordSourceStatus(frameStatus, raw: rawStatus, pts: sourcePts)
+        if transition == "suspended" {
+            session.logEvent(("type", "target_suspended"), ("recording_id", recordingId), ("frame_status", statusName),
+                             ("media_time_ms", lastMediaTimeMs))
+            if frameStatus == .stopped {
+                failLocally("ScreenCaptureKit reported SCFrameStatus.stopped for the target window", status: statusName)
+                return
+            }
+            if !windowStillExists() {
+                failLocally("target window left the window server list (closed or minimized)", status: statusName)
+                return
+            }
+            startLivenessWatch()
+        } else if transition == "resumed" {
+            session.logEvent(("type", "target_resumed"), ("recording_id", recordingId), ("media_time_ms", lastMediaTimeMs))
+        }
+        guard frameStatus == .complete else { return }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         appendFrame(pixelBuffer, sourcePts: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
     }
@@ -412,7 +566,10 @@ private final class NativeRecordDelegate: NSObject, SCStreamOutput, SCStreamDele
             didStartWriting = true
         }
 
-        guard input.isReadyForMoreMediaData else { return }
+        guard input.isReadyForMoreMediaData else {
+            writerNotReadyDrops += 1
+            return
+        }
         if adaptor.append(pixelBuffer, withPresentationTime: pts) {
             lastWrittenPts = pts
             if latestPixelBuffer != nil { latestWriterIndex = frameCount }
@@ -486,14 +643,18 @@ private final class NativeRecordDelegate: NSObject, SCStreamOutput, SCStreamDele
             }
             return row
         }
-        let document: [String: Any] = [
+        let samples = latestFrameLock.withLock { sourceSamples }
+        var document: [String: Any] = [
             "version": 1, "recording_id": recordingId, "video_file": outputURL.lastPathComponent,
             "video_digest": result.digest, "frames_ms": result.frames, "duration_ms": result.duration,
             "clock": ["source": "coremedia-host-clock",
                       "earliest_zero_unix_ms": firstMs + min(startClock.earliestOffsetMs, endClock.earliestOffsetMs),
                       "latest_zero_unix_ms": firstMs + max(startClock.latestOffsetMs, endClock.latestOffsetMs)],
-            "snapshots": snapshots
+            "snapshots": snapshots,
+            // One [media_ms, status] row per ScreenCaptureKit sample: idle is a repeat of the last image, not a new one.
+            "source_samples": samples
         ]
+        document.merge(sourceHealth()) { current, _ in current }
         let timingURL = URL(fileURLWithPath: outputURL.path + ".timing.json")
         try JSONSerialization.data(withJSONObject: document, options: [.sortedKeys]).write(to: timingURL, options: .atomic)
         return timingURL.path
@@ -506,6 +667,7 @@ private final class NativeRecordDelegate: NSObject, SCStreamOutput, SCStreamDele
         }
         guard !didFinish else { return }
         didFinish = true
+        stopLivenessWatch()
         stopSnapshots()
         clearStopHandler()
         latestFrameLock.withLock { latestPixelBuffer = nil }
